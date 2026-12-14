@@ -137,7 +137,7 @@ jobs:
           cp "rel/runboard-v$v-update.bin" "$site/firmware/runboard-v$v-update.bin"
           for p in bootloader partitions boot_app0; do cp "rel/runboard-v$v-$p.bin" "$site/firmware/runboard-$p.bin"; done
           base="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
-          notes=$(sed -n '/^[-*] /{s/^[-*] //;p}' "release-notes/v$v.md" | head -5 | paste -sd ';' - | sed 's/;/; /g')
+          notes=$(sed -n '/^[-*] /{s/^[-*] //;p}' "release-notes/v$v.md" | head -5 | jq -Rrs 'split("\n") | map(select(. != "")) | join("; ")')
           # Automatic install date: 30 days after release, unless the version is listed
           # in release-notes/hold.txt (then boards never auto-install it; manual update still works).
           if grep -qxF "$v" release-notes/hold.txt 2>/dev/null; then auto=""; else auto=$(date -u -d "$date + 30 days" +%F); fi
