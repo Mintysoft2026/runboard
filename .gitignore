@@ -1,0 +1,6 @@
+build/
+out/
+site/
+*.zip
+secrets*
+.DS_Store
