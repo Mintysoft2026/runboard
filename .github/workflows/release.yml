@@ -122,7 +122,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p rel
-          gh release download --dir rel
+          gh release download --pattern '*.bin' --dir rel
           ls -l rel
 
       - name: Build the website
