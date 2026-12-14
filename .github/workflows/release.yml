@@ -112,9 +112,6 @@ jobs:
   pages:
     needs: [build, release]
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - name: Download the binaries of the latest release
@@ -166,5 +163,16 @@ jobs:
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with: { path: site }
+
+  # Separate job so a failed deploy can be re-run without uploading a second site artifact.
+  deploy:
+    needs: pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Give GitHub a moment to register the site artifact
+        run: sleep 20
       - id: deploy
         uses: actions/deploy-pages@v4
