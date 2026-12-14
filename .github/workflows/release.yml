@@ -1,0 +1,170 @@
+# Builds the Runboard firmware and publishes it.
+#
+# Runs on every push to main that touches the firmware, the web installer or the
+# release notes (and can be started by hand from the Actions tab).
+#  - Compiles firmware/Runboard with arduino-cli for "ESP32 Dev Module".
+#  - If FW_VERSION in Runboard.ino has no GitHub Release yet, creates release
+#    vX.Y with both .bin files and the notes from release-notes/vX.Y.md.
+#  - Publishes the website (GitHub Pages): the one-click USB installer,
+#    the firmware files, and latest.json that the Runboard's "Check for updates" reads.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "firmware/**"
+      - "docs/**"
+      - "release-notes/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  ESP32_CORE: "esp32:esp32@3.0.7"
+  FQBN: "esp32:esp32:esp32:PartitionScheme=min_spiffs"
+  SKETCH: firmware/Runboard
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read firmware version
+        id: ver
+        run: |
+          v=$(sed -nE 's/^#define FW_VERSION "([0-9.]+)".*/\1/p' "$SKETCH/Runboard.ino")
+          test -n "$v" || { echo "FW_VERSION not found"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Firmware version $v"
+
+      - name: Refuse builds with a real Wi-Fi password in them
+        run: |
+          if grep -E 'WIFI_PASSWORD *= *"' "$SKETCH/Runboard.ino" | grep -vEq '= *"(YOUR_WIFI_PASSWORD)?"'; then
+            echo "Runboard.ino has a real Wi-Fi password in it. Public builds must not."; exit 1
+          fi
+          test -f "release-notes/v${{ steps.ver.outputs.version }}.md" || {
+            echo "Missing release-notes/v${{ steps.ver.outputs.version }}.md"; exit 1; }
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install "$ESP32_CORE"
+          arduino-cli lib install "ESP32 HUB75 LED MATRIX PANEL DMA Display@3.1.3" "Adafruit GFX Library" "Adafruit BusIO" "ArduinoJson@7.4.2" "PubSubClient@2.8"
+
+      - name: Compile
+        run: |
+          arduino-cli compile --fqbn "$FQBN" --output-dir build --warnings default "$SKETCH"
+          ls -l build
+
+      - name: Collect binaries
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          mkdir -p out
+          cp build/Runboard.ino.bin        "out/runboard-v$v-update.bin"   # for Wi-Fi updates (runboard.local/update)
+          cp build/Runboard.ino.merged.bin "out/runboard-v$v-full.bin"     # for first install over USB (offset 0x0), wipes settings
+          cp build/Runboard.ino.bootloader.bin "out/runboard-v$v-bootloader.bin"   # 0x1000
+          cp build/Runboard.ino.partitions.bin "out/runboard-v$v-partitions.bin"   # 0x8000
+          cp "$(find ~/.arduino15/packages/esp32/hardware/esp32 -name boot_app0.bin | head -1)" "out/runboard-v$v-boot_app0.bin"   # 0xe000
+          (cd out && sha256sum *.bin > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: firmware, path: out }
+
+      - name: Create the GitHub Release if this version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ needs.build.outputs.version }}
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "Release v$v already exists, not changing it."
+          else
+            gh release create "v$v" out/*.bin out/SHA256SUMS.txt \
+              --target "$GITHUB_SHA" --title "Runboard v$v" \
+              --notes-file "release-notes/v$v.md" --latest
+          fi
+
+  pages:
+    needs: [build, release]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the binaries of the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p rel
+          gh release download --dir rel
+          ls -l rel
+
+      - name: Build the website
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --json tagName -q .tagName)
+          v=${tag#v}
+          date=$(gh release view --json publishedAt -q '.publishedAt[0:10]')
+          site=site
+          mkdir -p $site/firmware
+          cp -r docs/. $site/
+          cp "rel/runboard-v$v-full.bin"   $site/firmware/runboard-full.bin
+          cp "rel/runboard-v$v-update.bin" $site/firmware/runboard-ota.bin
+          cp "rel/runboard-v$v-update.bin" "$site/firmware/runboard-v$v-update.bin"
+          for p in bootloader partitions boot_app0; do cp "rel/runboard-v$v-$p.bin" "$site/firmware/runboard-$p.bin"; done
+          base="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          notes=$(sed -n '/^[-*] /{s/^[-*] //;p}' "release-notes/v$v.md" | head -5 | paste -sd ';' - | sed 's/;/; /g')
+          # Automatic install date: 30 days after release, unless the version is listed
+          # in release-notes/hold.txt (then boards never auto-install it; manual update still works).
+          if grep -qxF "$v" release-notes/hold.txt 2>/dev/null; then auto=""; else auto=$(date -u -d "$date + 30 days" +%F); fi
+          md5=$(md5sum $site/firmware/runboard-ota.bin | cut -d' ' -f1)
+          jq -n --arg v "$v" --arg d "$date" --arg n "$notes" --arg md5 "$md5" --arg auto "$auto" \
+                --arg bin "$base/firmware/runboard-ota.bin" \
+                --arg url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" \
+                '{version:$v, date:$d, notes:$n, bin:$bin, md5:$md5, auto_install_after:(if $auto=="" then null else $auto end), release_url:$url}' > $site/latest.json
+          # Older versions, newest first, for "Roll back" on the settings page (all kept on Pages).
+          echo '[]' > prev.json
+          for t in $(gh release list --limit 20 --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName'); do
+            pv=${t#v}; [ "$pv" = "$v" ] && continue
+            gh release download "$t" --pattern "runboard-$t-update.bin" --dir $site/firmware || continue
+            pmd5=$(md5sum "$site/firmware/runboard-$t-update.bin" | cut -d' ' -f1)
+            jq --arg v "$pv" --arg b "$base/firmware/runboard-$t-update.bin" --arg m "$pmd5" \
+               '. + [{version:$v, bin:$b, md5:$m}]' prev.json > prev.tmp && mv prev.tmp prev.json
+          done
+          jq --slurpfile p prev.json '. + {previous:$p[0]}' $site/latest.json > l.tmp && mv l.tmp $site/latest.json
+          jq --arg v "$v" '.version=$v' docs/manifest.json > $site/manifest.json
+          sed -i "s/{{VERSION}}/$v/g; s/{{DATE}}/$date/g" $site/index.html
+          cat $site/latest.json $site/manifest.json
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+      - id: deploy
+        uses: actions/deploy-pages@v4

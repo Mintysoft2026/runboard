@@ -19,8 +19,9 @@ Each [release](https://github.com/Mintysoft2026/runboard/releases) has:
 
 | File | Use it for |
 |---|---|
-| `runboard-vX.Y-full.bin` | First install over USB at address `0x0` (bootloader, partitions and app in one file). The web installer uses this. |
+| `runboard-vX.Y-full.bin` | First install over USB at address `0x0` (bootloader, partitions and app in one file). Erases settings. |
 | `runboard-vX.Y-update.bin` | Wi-Fi update through `http://runboard.local/update` or **Check for updates**. |
+| `runboard-vX.Y-bootloader.bin`, `-partitions.bin`, `-boot_app0.bin` | The separate parts for esptool: 0x1000, 0x8000, 0xe000, with the update file at 0x10000. Keeps Wi-Fi and settings. |
 | `SHA256SUMS.txt` | Checksums of both files. |
 
 ## For the maintainer: making a release
@@ -28,7 +29,10 @@ Each [release](https://github.com/Mintysoft2026/runboard/releases) has:
 1. Change `FW_VERSION` in `firmware/Runboard/Runboard.ino` (for example `"1.3"`).
 2. Add `release-notes/v1.3.md` with a short bullet list of what changed.
 3. Push to `main`. GitHub Actions builds the firmware, creates release **v1.3** with both `.bin` files,
-   and updates the installer page and `latest.json`. Every Runboard then sees the update.
+   and updates the installer page and `latest.json`. Every Runboard then sees the update, and installs it
+   by itself 30 days after release (overnight) unless the owner turned that off.
+4. To stop a bad version being installed automatically, add its number (e.g. `1.3`) on a new line in
+   `release-notes/hold.txt` and push. People can still install it by hand, and **Roll back** goes to the previous version.
 
 The update file the Runboards read is https://mintysoft2026.github.io/runboard/latest.json:
 

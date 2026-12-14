@@ -6,10 +6,10 @@
     {
       "chipFamily": "ESP32",
       "parts": [
-        {
-          "path": "firmware/runboard-full.bin",
-          "offset": 0
-        }
+        { "path": "firmware/runboard-bootloader.bin", "offset": 4096 },
+        { "path": "firmware/runboard-partitions.bin", "offset": 32768 },
+        { "path": "firmware/runboard-boot_app0.bin", "offset": 57344 },
+        { "path": "firmware/runboard-ota.bin", "offset": 65536 }
       ]
     }
   ]

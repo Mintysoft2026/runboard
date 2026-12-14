@@ -1,0 +1,2458 @@
+/*
+  Runboard  -  turns the Run-DMD's two 64x32 red/green HUB08 LED panels into a
+  "digital Vestaboard Note" for Mintyserver, plus a clock and the original
+  Run-DMD pinball animations.
+
+  Built to "Mintyboard display spec: one Vestaboard Note contract for all boards"
+  (Dec 12, 2026). vesta_emu.py from the RPI2DMD project is the reference.
+
+  Local API, port 7000, header X-Vestaboard-Local-Api-Key (empty key setting = accept any):
+    POST /local-api/message     body [[15 codes],[..],[..]]  (3 x 15, codes 0-71)
+                                or {"characters":[..], "strategy":"column", "step_interval_ms":60, "step_size":1}
+                                -> 201 {"message":"ok"}  | 400 bad shape/code | 401 wrong key
+    GET  /local-api/message     -> 200 the current 3 x 15 array
+    POST /local-api/enablement  -> 200 {"message":"Local API enabled","apiKey":"..."}
+    POST /emu/mode              {"mode":"note"|"dmd"|"toggle"} -> 200 {"note_mode":true|false}
+  Runboard extras (not part of the spec, Mintyserver doesn't need them):
+    POST /local-api/animation   {"name":"MEDIEVAL_MADNESS_012"} or {"index":123}
+    POST /local-api/text        plain text, turned into a 3 x 15 message
+
+  Display behaviour (spec "Display behaviour"):
+    - Normal display = clock (NTP, UK GMT/BST) with random Run-DMD animations from microSD.
+    - A message switches to the Note at once (with its transition) and holds it for
+      the hold time (10 min default, settings page). Each message restarts the timer.
+      Hold 0 = show the Note permanently. When the hold ends: back to the clock,
+      the last message is kept for GET. After a reboot: clock, blank last message.
+  Drawing (spec "Drawing on LED panels"): 8x10 cells, 4 px spare each side and
+  1 px top/bottom, 5x7 font centred, colour tiles with a 1 px gap, red/green colour column.
+
+  Settings page: http://runboard.local   Firmware upload: http://runboard.local/update
+
+  Board: "ESP32 Dev Module" (ESP32-WROOM-32), esp32 boards package 2.x or 3.x.
+  Libraries (Arduino Library Manager):
+    - "ESP32 HUB75 LED MATRIX PANEL DMA Display" by mrcodetastic (v3.x)
+    - "Adafruit GFX Library" (+ "Adafruit BusIO" which it asks for)
+    - "ArduinoJson" by Benoit Blanchon (v7.x)
+  Wiring: see README.md next to this file (unchanged from the build guide).
+*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <HTTPUpdateServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <SPI.h>
+#include <SD.h>
+#include <time.h>
+#include <vector>
+#include <ArduinoJson.h>
+#include <Adafruit_GFX.h>
+#include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <DNSServer.h>
+#include <Update.h>
+#include <PubSubClient.h>
+#include <algorithm>
+#include "esp_ota_ops.h"
+#include "roots.h"
+
+// ======================= EDIT THESE (optional) ================
+// Wi-Fi is set up on the Runboard itself: the "Runboard-Setup" hotspot or the browser
+// installer asks for it. Fill these in only if you build it yourself and want to skip that.
+const char* WIFI_SSID     = "";
+const char* WIFI_PASSWORD = "";
+
+// Username for the web pages. The password starts as ADMIN_PASS and is changed in the
+// setup hotspot or on the Wi-Fi page (it is then stored on the board).
+const char* ADMIN_USER = "admin";
+const char* ADMIN_PASS = "runboard";
+// Where "Check for updates" looks (can be changed on the Updates page)
+#define DEFAULT_UPDATE_URL "https://mintysoft2026.github.io/runboard/latest.json"
+// The Local API key is NOT set here: type your own on the settings page
+// (http://runboard.local) and put the same key in Mintyserver's board list.
+// ==============================================================
+
+// ---- Pins (ESP32 GPIO numbers). Panel signals go through the 74AHCT125s. ----
+// Real HUB08 pinout (checked with a meter 2026-12-13): odd pins 1,3,5,13,15 are GND.
+#define PIN_R1   26   // box header pin 9
+#define PIN_G1   25   // pin 10
+#define PIN_R2   14   // pin 11
+#define PIN_G2   27   // pin 12
+#define PIN_A    32   // pin 2
+#define PIN_B    33   // pin 4
+#define PIN_C    21   // pin 6
+#define PIN_D    15   // pin 8
+#define PIN_LAT   4   // pin 14
+#define PIN_OE   22   // pin 7
+#define PIN_CLK  16   // pin 16
+#define PIN_B1_UNUSED  2    // HUB08 has no blue; the driver still wants a pin. Leave unconnected.
+#define PIN_B2_UNUSED 12    // leave unconnected
+// microSD module (SPI)
+#define PIN_SD_SCK  18
+#define PIN_SD_MISO 19
+#define PIN_SD_MOSI 23
+#define PIN_SD_CS   13
+
+// Firmware version: goes up by one with every release (shown at start-up and on the settings page).
+// History: 1.0 = first Wi-Fi release, 1.1 = colour test, colour modes, start-up screen,
+// 1.2 = scorekeeper, timers, live info, Home Assistant, Wi-Fi setup hotspot, web updates.
+#define FW_VERSION "1.2"
+
+const char* HOSTNAME = "runboard";        // runboard.local (rundmd.local is the old clock's time-sync add-on)
+const char* UK_TZ = "GMT0BST,M3.5.0/1,M10.5.0";
+const int W = 128, H = 32;
+const int ROWS = 3, COLS = 15;            // Vestaboard Note
+const int CW = 8, CH = 10;                // cell size in pixels
+const int OX = (W - CW * COLS) / 2;       // 4 px spare each side
+const int OY = (H - CH * ROWS) / 2;       // 1 px spare top and bottom
+
+MatrixPanel_I2S_DMA* dma = nullptr;
+GFXcanvas8 canvas(W, H);   // clock/animations: shade 0..15.  Note: colour index into NOTE_PAL.
+WebServer server(80);
+WebServer api(7000);       // Vestaboard Local API port
+HTTPUpdateServer httpUpdater;
+Preferences prefs;
+
+// ---------------- settings ----------------
+String apiKey;        // empty = accept any key (testing only)
+int  holdMin;         // minutes the Note stays up after a message (0 = permanent)
+int  brightness;      // 0..255 panel brightness
+int  redGain, greenGain;  // 0..100 %, colour of the clock and animations (red only = 100/0, amber = 100/100)
+int  colourMode;      // 0 = one colour (redGain/greenGain), 1 = fire (dim red -> bright yellow), 2 = red -> amber -> green by brightness
+bool invertData;      // some HUB08 panels light on a LOW data line
+bool swapPanels;      // if the left and right halves come out swapped
+int  animEveryMin;    // random animation every N minutes while the clock shows (0 = off)
+int  animSpeedPct;    // 100 = durations as stored on the card
+bool clock24;
+bool flipEffect;      // flap flips for messages sent without a "strategy"
+int  flipMs;          // time per flap step
+int  flipSteps;       // most flaps a character goes through
+// Panel signal timing (changing any of these restarts the board)
+int  clkMHz;          // 8, 10, 16 or 20: speed of the CLK line (lower = more tolerant of long wires)
+bool clkPhase;       // true = data changes on the falling clock edge (library default)
+int  latBlank;        // 1..8 clock pulses of blanking around each latch (more = fewer stray dots)
+bool restartPending = false; unsigned long restartAt = 0;
+bool infoMono = false;  // live info, scoreboard and timer screens in red only
+
+void loadSettings() {
+  prefs.begin("runboard", true);
+  apiKey       = prefs.getString("key", "");
+  holdMin      = prefs.getInt("holdmin", 10);
+  brightness   = prefs.getInt("bright", 128);
+  redGain      = prefs.getInt("rgain", 100);
+  greenGain    = prefs.getInt("ggain", 0);
+  colourMode   = prefs.getInt("cmode", 0);
+  invertData   = prefs.getBool("invert", false);
+  swapPanels   = prefs.getBool("swap", false);
+  animEveryMin = prefs.getInt("animevery", 5);
+  animSpeedPct = prefs.getInt("animspeed", 100);
+  clock24      = prefs.getBool("clock24", true);
+  flipEffect   = prefs.getBool("flip2", false);   // off by default: plain messages just appear, as in the spec
+  flipMs       = prefs.getInt("flipms", 60);
+  flipSteps    = prefs.getInt("flipsteps", 12);
+  clkMHz       = prefs.getInt("clkmhz", 8);
+  clkPhase     = prefs.getBool("clkphase", true);
+  latBlank     = prefs.getInt("latblank", 4);
+  prefs.end();
+}
+void saveSettings() {
+  prefs.begin("runboard", false);
+  prefs.putString("key", apiKey);
+  prefs.putInt("holdmin", holdMin);
+  prefs.putInt("bright", brightness);
+  prefs.putInt("rgain", redGain);
+  prefs.putInt("ggain", greenGain);
+  prefs.putInt("cmode", colourMode);
+  prefs.putBool("invert", invertData);
+  prefs.putBool("swap", swapPanels);
+  prefs.putInt("animevery", animEveryMin);
+  prefs.putInt("animspeed", animSpeedPct);
+  prefs.putBool("clock24", clock24);
+  prefs.putBool("flip2", flipEffect);
+  prefs.putInt("flipms", flipMs);
+  prefs.putInt("flipsteps", flipSteps);
+  prefs.putInt("clkmhz", clkMHz);
+  prefs.putBool("clkphase", clkPhase);
+  prefs.putInt("latblank", latBlank);
+  prefs.end();
+}
+
+// ---------------- display output ----------------
+// Clock and animations: 16 shades -> 8-bit LED level, coloured with redGain/greenGain
+const uint8_t LEVEL[16] = {0, 2, 4, 7, 11, 16, 23, 32, 43, 56, 72, 91, 113, 145, 190, 255};
+
+// Note colours on red/green panels (spec table, "Red/green-only panels" column). {red, green}
+enum { P_OFF, P_TEXT, P_RED, P_ORANGE, P_YELLOW, P_GREEN, P_DIMGREEN, P_DIMRED, P_WHITE, P_COUNT };
+const uint8_t NOTE_PAL[P_COUNT][2] = {
+  {0, 0},       // off (also empty tiles and code 70 black)
+  {255, 255},   // letters: amber = red + green
+  {255, 0},     // 63 red
+  {255, 128},   // 64 orange = red + half green
+  {255, 255},   // 65 yellow = red + green
+  {0, 255},     // 66 green
+  {0, 90},      // 67 blue   = dim green, checkerboard
+  {90, 0},      // 68 violet = dim red, checkerboard
+  {255, 255},   // 69 white, 71 filled = full red + green
+};
+
+// One shade (0..15) of the clock or an animation -> red and green levels, per the colour setting
+void shadeColour(uint8_t s, uint8_t& r, uint8_t& g) {
+  uint16_t l = LEVEL[s & 15];
+  if (colourMode == 1) {            // fire: faint parts red, bright parts orange then yellow
+    r = l; g = (uint16_t)l * (s * s) / 225;
+  } else if (colourMode == 2) {     // red -> amber -> green as the shade gets brighter
+    uint16_t h = s * 2;             // 0..30
+    r = l * (h < 15 ? 15 : 30 - h) / 15; g = l * (h > 15 ? 15 : h) / 15;
+  } else { r = l * redGain / 100; g = l * greenGain / 100; }
+}
+
+void putPixel(int x, int y, uint8_t r, uint8_t g) {
+  if (invertData) { r = 255 - r; g = 255 - g; }
+  dma->drawPixelRGB888(swapPanels ? (x + 64) % W : x, y, r, g, 0);
+}
+
+void present(bool note, bool info = false) {
+  uint8_t* buf = canvas.getBuffer();
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      uint8_t v = buf[y * W + x], r, g;
+      if (note) { v = v < P_COUNT ? v : 0; r = NOTE_PAL[v][0]; g = NOTE_PAL[v][1]; if (info && infoMono) { r = max(r, g); g = 0; } }
+      else shadeColour(v & 15, r, g);
+      putPixel(x, y, r, g);
+    }
+  }
+  dma->flipDMABuffer();
+}
+
+// ---------------- Vestaboard characters ----------------
+// 5x7 glyphs for codes 0..62, column-major, bit 0 = top row. Same font table as
+// vesta_emu.py (classic GLCD font). Unused codes 43,45,51,57,58,61 are blank; 62 = heart.
+const uint8_t GLYPH[63][5] = {
+  {0x00,0x00,0x00,0x00,0x00},  // 0  
+  {0x7C,0x12,0x11,0x12,0x7C},  // 1 A
+  {0x7F,0x49,0x49,0x49,0x36},  // 2 B
+  {0x3E,0x41,0x41,0x41,0x22},  // 3 C
+  {0x7F,0x41,0x41,0x41,0x3E},  // 4 D
+  {0x7F,0x49,0x49,0x49,0x41},  // 5 E
+  {0x7F,0x09,0x09,0x09,0x01},  // 6 F
+  {0x3E,0x41,0x41,0x51,0x73},  // 7 G
+  {0x7F,0x08,0x08,0x08,0x7F},  // 8 H
+  {0x00,0x41,0x7F,0x41,0x00},  // 9 I
+  {0x20,0x40,0x41,0x3F,0x01},  // 10 J
+  {0x7F,0x08,0x14,0x22,0x41},  // 11 K
+  {0x7F,0x40,0x40,0x40,0x40},  // 12 L
+  {0x7F,0x02,0x1C,0x02,0x7F},  // 13 M
+  {0x7F,0x04,0x08,0x10,0x7F},  // 14 N
+  {0x3E,0x41,0x41,0x41,0x3E},  // 15 O
+  {0x7F,0x09,0x09,0x09,0x06},  // 16 P
+  {0x3E,0x41,0x51,0x21,0x5E},  // 17 Q
+  {0x7F,0x09,0x19,0x29,0x46},  // 18 R
+  {0x26,0x49,0x49,0x49,0x32},  // 19 S
+  {0x03,0x01,0x7F,0x01,0x03},  // 20 T
+  {0x3F,0x40,0x40,0x40,0x3F},  // 21 U
+  {0x1F,0x20,0x40,0x20,0x1F},  // 22 V
+  {0x3F,0x40,0x38,0x40,0x3F},  // 23 W
+  {0x63,0x14,0x08,0x14,0x63},  // 24 X
+  {0x03,0x04,0x78,0x04,0x03},  // 25 Y
+  {0x61,0x59,0x49,0x4D,0x43},  // 26 Z
+  {0x00,0x42,0x7F,0x40,0x00},  // 27 1
+  {0x72,0x49,0x49,0x49,0x46},  // 28 2
+  {0x21,0x41,0x49,0x4D,0x33},  // 29 3
+  {0x18,0x14,0x12,0x7F,0x10},  // 30 4
+  {0x27,0x45,0x45,0x45,0x39},  // 31 5
+  {0x3C,0x4A,0x49,0x49,0x31},  // 32 6
+  {0x41,0x21,0x11,0x09,0x07},  // 33 7
+  {0x36,0x49,0x49,0x49,0x36},  // 34 8
+  {0x46,0x49,0x49,0x29,0x1E},  // 35 9
+  {0x3E,0x51,0x49,0x45,0x3E},  // 36 0
+  {0x00,0x00,0x5F,0x00,0x00},  // 37 !
+  {0x3E,0x41,0x5D,0x59,0x4E},  // 38 @
+  {0x14,0x7F,0x14,0x7F,0x14},  // 39 #
+  {0x24,0x2A,0x7F,0x2A,0x12},  // 40 $
+  {0x00,0x1C,0x22,0x41,0x00},  // 41 (
+  {0x00,0x41,0x22,0x1C,0x00},  // 42 )
+  {0x00,0x00,0x00,0x00,0x00},  // 43 (unused)
+  {0x08,0x08,0x08,0x08,0x08},  // 44 -
+  {0x00,0x00,0x00,0x00,0x00},  // 45 (unused)
+  {0x08,0x08,0x3E,0x08,0x08},  // 46 +
+  {0x36,0x49,0x56,0x20,0x50},  // 47 &
+  {0x14,0x14,0x14,0x14,0x14},  // 48 =
+  {0x00,0x56,0x36,0x00,0x00},  // 49 ;
+  {0x00,0x36,0x36,0x00,0x00},  // 50 :
+  {0x00,0x00,0x00,0x00,0x00},  // 51 (unused)
+  {0x00,0x00,0x03,0x00,0x00},  // 52 '
+  {0x00,0x07,0x00,0x07,0x00},  // 53 "
+  {0x23,0x13,0x08,0x64,0x62},  // 54 %
+  {0x00,0x50,0x30,0x00,0x00},  // 55 ,
+  {0x00,0x60,0x60,0x00,0x00},  // 56 .
+  {0x00,0x00,0x00,0x00,0x00},  // 57 (unused)
+  {0x00,0x00,0x00,0x00,0x00},  // 58 (unused)
+  {0x20,0x10,0x08,0x04,0x02},  // 59 /
+  {0x02,0x01,0x59,0x09,0x06},  // 60 ?
+  {0x00,0x00,0x00,0x00,0x00},  // 61 (unused)
+  {0x0C,0x1E,0x3C,0x1E,0x0C},  // 62 HEART
+};
+
+uint8_t charToCode(char ch) {
+  if (ch >= 'a' && ch <= 'z') ch -= 32;
+  if (ch >= 'A' && ch <= 'Z') return ch - 'A' + 1;
+  if (ch >= '1' && ch <= '9') return ch - '1' + 27;
+  switch (ch) {
+    case '0': return 36; case '!': return 37; case '@': return 38; case '#': return 39;
+    case '$': return 40; case '(': return 41; case ')': return 42; case '-': return 44;
+    case '+': return 46; case '&': return 47; case '=': return 48; case ';': return 49;
+    case ':': return 50; case '\'': return 52; case '"': return 53; case '%': return 54;
+    case ',': return 55; case '.': return 56; case '/': return 59; case '?': return 60;
+  }
+  return 0;
+}
+char codeToText(uint8_t k) {     // for the settings page preview only
+  if (k >= 1 && k <= 26) return 'A' + k - 1;
+  if (k >= 27 && k <= 35) return '1' + k - 27;
+  if (k >= 63) return '#';
+  const char* tbl = "0!@#$()_-_+&=;:_'\"%,.__/?_o";   // codes 36..62, _ = unused code
+  if (k >= 36 && k <= 62) { char c = tbl[k - 36]; return c == '_' ? ' ' : c; }
+  return ' ';
+}
+
+// ---------------- the Note ----------------
+uint8_t board[ROWS][COLS];   // last message received (what GET returns)
+uint8_t shown[ROWS][COLS];   // what is drawn (differs from board during a transition)
+bool seam[ROWS][COLS];       // cells that flipped on this step: drawn with a dark "flap" line
+bool noteMode = false;
+bool holdArmed = false;
+unsigned long holdStart = 0, holdMs = 0;
+
+bool noteOnTop();
+void drawNote() {
+  if (!noteOnTop()) return;   // a scoreboard, timer or alarm has the screen
+  canvas.fillScreen(P_OFF);
+  for (int r = 0; r < ROWS; r++) {
+    for (int c = 0; c < COLS; c++) {
+      uint8_t code = shown[r][c];
+      int x0 = OX + c * CW, y0 = OY + r * CH;
+      if (code >= 63 && code <= 71) {                 // colour tile: fills the cell, 1 px gap
+        uint8_t p = P_OFF; bool checker = false;
+        switch (code) {
+          case 63: p = P_RED; break;     case 64: p = P_ORANGE; break; case 65: p = P_YELLOW; break;
+          case 66: p = P_GREEN; break;   case 67: p = P_DIMGREEN; checker = true; break;
+          case 68: p = P_DIMRED; checker = true; break;
+          case 69: case 71: p = P_WHITE; break;   // 70 black stays off
+        }
+        for (int y = 0; y < CH - 1; y++)
+          for (int x = 0; x < CW - 1; x++)
+            if (!checker || ((x + y) & 1) == 0) canvas.drawPixel(x0 + x, y0 + y, p);
+      } else {                                         // letter (empty tiles are off on red/green panels)
+        const uint8_t* g = GLYPH[code < 63 ? code : 0];
+        int gx = x0 + (CW - 1 - 5) / 2, gy = y0 + (CH - 1 - 7) / 2;
+        for (int col = 0; col < 5; col++)
+          for (int row = 0; row < 7; row++)
+            if (g[col] >> row & 1) canvas.drawPixel(gx + col, gy + row, P_TEXT);
+      }
+      if (seam[r][c]) canvas.drawFastHLine(x0, y0 + (CH - 1) / 2, CW - 1, P_OFF);
+    }
+  }
+  present(true);
+}
+
+// ---- transitions ("strategy") ----
+bool revealing = false;
+uint8_t groupOf[ROWS][COLS];
+int nGroups = 0, revealed = 0, revealStepMs = 60, revealStepSize = 1;
+unsigned long nextReveal = 0;
+
+bool setupStrategy(const String& s) {
+  if (s == "column")              { for (int r = 0; r < ROWS; r++) for (int c = 0; c < COLS; c++) groupOf[r][c] = c; nGroups = COLS; }
+  else if (s == "reverse-column") { for (int r = 0; r < ROWS; r++) for (int c = 0; c < COLS; c++) groupOf[r][c] = COLS - 1 - c; nGroups = COLS; }
+  else if (s == "edges-to-center") {   // columns 0,14,1,13,2,12... one at a time (same order as vesta_emu.py)
+    for (int c = 0; c < COLS; c++) { int k = min(c, COLS - 1 - c); int g = 2 * k + (c > COLS - 1 - c ? 1 : 0);
+      for (int r = 0; r < ROWS; r++) groupOf[r][c] = g; }
+    nGroups = COLS;
+  }
+  else if (s == "row")      { for (int r = 0; r < ROWS; r++) for (int c = 0; c < COLS; c++) groupOf[r][c] = r; nGroups = ROWS; }
+  else if (s == "diagonal") { for (int r = 0; r < ROWS; r++) for (int c = 0; c < COLS; c++) groupOf[r][c] = r + c; nGroups = ROWS + COLS - 1; }
+  else if (s == "random") {
+    uint8_t order[ROWS * COLS];
+    for (int i = 0; i < ROWS * COLS; i++) order[i] = i;
+    for (int i = ROWS * COLS - 1; i > 0; i--) { int j = esp_random() % (i + 1); uint8_t t = order[i]; order[i] = order[j]; order[j] = t; }
+    for (int i = 0; i < ROWS * COLS; i++) groupOf[order[i] / COLS][order[i] % COLS] = i;
+    nGroups = ROWS * COLS;
+  }
+  else return false;
+  return true;
+}
+
+void serviceReveal() {
+  if (!revealing || (long)(millis() - nextReveal) < 0) return;
+  nextReveal = millis() + revealStepMs;
+  revealed += revealStepSize;
+  for (int r = 0; r < ROWS; r++) for (int c = 0; c < COLS; c++)
+    if (groupOf[r][c] < revealed) shown[r][c] = board[r][c];
+  if (revealed >= nGroups) revealing = false;
+  drawNote();
+}
+
+// ---- flap flips (Runboard option, for messages without a strategy) ----
+const uint8_t DRUM[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,
+                        27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,44,46,47,48,49,50,52,53,54,55,56,59,60,62,
+                        63,64,65,66,67,68,69,70,71};
+const int DRUM_N = sizeof(DRUM);
+int drumPos(uint8_t code) { for (int i = 0; i < DRUM_N; i++) if (DRUM[i] == code) return i; return -1; }
+
+bool flipping = false;
+int8_t flipDelay[ROWS][COLS];
+unsigned long nextFlip = 0;
+
+void startFlips() {
+  for (int r = 0; r < ROWS; r++) for (int c = 0; c < COLS; c++) {
+    seam[r][c] = false;
+    if (shown[r][c] == board[r][c]) continue;
+    int from = drumPos(shown[r][c]), to = drumPos(board[r][c]);
+    if (to < 0) to = 0;              // unused codes are drawn blank: flip to blank, then swap in
+    if (from < 0) { from = 0; shown[r][c] = 0; }
+    int dist = (to - from + DRUM_N) % DRUM_N;
+    if (dist > flipSteps) shown[r][c] = DRUM[(to - flipSteps + DRUM_N) % DRUM_N];   // skip ahead: keep it brisk
+    flipDelay[r][c] = c + (esp_random() % 3);   // ripple from left to right
+  }
+  flipping = true; nextFlip = millis();
+}
+
+void serviceFlips() {
+  if (!flipping || (long)(millis() - nextFlip) < 0) return;
+  nextFlip = millis() + flipMs;
+  bool busy = false;
+  for (int r = 0; r < ROWS; r++) for (int c = 0; c < COLS; c++) {
+    seam[r][c] = false;
+    if (shown[r][c] == board[r][c]) continue;
+    busy = true;
+    if (flipDelay[r][c] > 0) { flipDelay[r][c]--; continue; }
+    int to = drumPos(board[r][c]), at = drumPos(shown[r][c]);
+    if (to < 0 && at == 0) { shown[r][c] = board[r][c]; continue; }   // blank reached: unused code, done
+    shown[r][c] = DRUM[(max(at, 0) + 1) % DRUM_N];
+    seam[r][c] = shown[r][c] != board[r][c];
+  }
+  if (!busy) flipping = false;
+  drawNote();
+}
+
+// ---------------- clock ----------------
+bool timeValid() { return time(nullptr) > 1700000000; }
+
+void drawClock() {
+  canvas.fillScreen(0);
+  if (!timeValid()) {
+    canvas.setTextSize(1); canvas.setCursor(40, 12); canvas.setTextColor(15); canvas.print("RUNBOARD");
+    canvas.setCursor(19, 22); canvas.setTextColor(6);
+    canvas.print(WiFi.isConnected() ? "GETTING TIME..." : "WIFI...");
+    present(false); return;
+  }
+  time_t now = time(nullptr); struct tm t; localtime_r(&now, &t);
+  int hr = clock24 ? t.tm_hour : ((t.tm_hour + 11) % 12 + 1);
+  char hm[6]; snprintf(hm, sizeof(hm), clock24 ? "%02d:%02d" : "%d:%02d", hr, t.tm_min);
+  if (t.tm_sec % 2) { char* p = strchr(hm, ':'); if (p) *p = ' '; }   // blinking colon
+  canvas.setTextSize(3); canvas.setTextColor(15);
+  int wpx = strlen(hm) * 18 - 3;
+  canvas.setCursor((W - wpx) / 2, 0); canvas.print(hm);
+  char date[20]; strftime(date, sizeof(date), "%a %d %b", &t);
+  for (char* p = date; *p; p++) *p = toupper(*p);
+  canvas.setTextSize(1); canvas.setTextColor(8);
+  canvas.setCursor((W - (int)strlen(date) * 6 + 1) / 2, 24); canvas.print(date);
+  present(false);
+}
+
+// ---------------- animations from microSD ----------------
+bool sdOk = false;
+std::vector<uint16_t> enabledAnims;   // indexes allowed in the random rotation
+int animTotal = 0;
+
+struct Player {
+  bool active = false;
+  File f;
+  uint16_t frames = 0, steps = 0, step = 0;
+  uint8_t list[512];
+  unsigned long nextAt = 0;
+  String name;
+} player;
+
+void loadAnimIndex() {
+  enabledAnims.clear(); animTotal = 0;
+  File n = SD.open("/anim/names.txt");
+  if (!n) return;
+  while (n.available()) {
+    String l = n.readStringUntil('\n');
+    int c1 = l.indexOf(','), c2 = l.indexOf(',', c1 + 1);
+    if (c1 < 0 || c2 < 0) continue;
+    animTotal++;
+    if (l.substring(c1 + 1, c2).toInt()) enabledAnims.push_back(l.substring(0, c1).toInt());
+  }
+  n.close();
+}
+
+int findAnimByName(const String& want) {
+  File n = SD.open("/anim/names.txt");
+  if (!n) return -1;
+  String w = want; w.trim(); w.toUpperCase();
+  int found = -1;
+  while (n.available()) {
+    String l = n.readStringUntil('\n'); l.trim();
+    int c1 = l.indexOf(','), c2 = l.indexOf(',', c1 + 1);
+    if (c2 < 0) continue;
+    String nm = l.substring(c2 + 1); nm.toUpperCase();
+    if (nm == w) { found = l.substring(0, c1).toInt(); break; }
+    if (found < 0 && nm.startsWith(w)) found = l.substring(0, c1).toInt();   // first prefix match as fallback
+  }
+  n.close();
+  return found;
+}
+
+void stopAnimation() { if (player.f) player.f.close(); player.active = false; }
+
+bool startAnimation(int index) {
+  if (!sdOk) return false;
+  stopAnimation();
+  char path[24]; snprintf(path, sizeof(path), "/anim/%04d.rda", index);
+  File f = SD.open(path);
+  if (!f) return false;
+  uint8_t hdr[8];
+  if (f.read(hdr, 8) != 8 || memcmp(hdr, "RDA1", 4)) { f.close(); return false; }
+  player.frames = hdr[4] | (hdr[5] << 8);
+  player.steps  = min((int)(hdr[6] | (hdr[7] << 8)), 256);
+  f.read(player.list, player.steps * 2);
+  player.f = f; player.step = 0; player.nextAt = millis(); player.active = true;
+  player.name = String(index);
+  return true;
+}
+
+uint8_t frameBuf[2048];
+void showCurrent();
+
+void serviceAnimation() {
+  if (!player.active || (long)(millis() - player.nextAt) < 0) return;
+  if (player.step >= player.steps) { stopAnimation(); showCurrent(); return; }
+  uint8_t fno = player.list[player.step * 2], dur = player.list[player.step * 2 + 1];
+  if (fno >= 1 && fno <= player.frames) {
+    // file layout: 8-byte header, 2*steps playlist bytes, then frames of 2048 bytes
+    uint32_t hdrSteps = player.f.size() - (uint32_t)player.frames * 2048 - 8;   // real playlist length in bytes
+    player.f.seek(8 + hdrSteps + (uint32_t)(fno - 1) * 2048);
+    player.f.read(frameBuf, 2048);
+    uint8_t* buf = canvas.getBuffer();
+    for (int i = 0; i < 2048; i++) { buf[2 * i] = frameBuf[i] >> 4; buf[2 * i + 1] = frameBuf[i] & 15; }
+    present(false);
+  }
+  unsigned long ms = (unsigned long)max((int)dur, 15) * 100 / max(animSpeedPct, 10);
+  player.nextAt = millis() + ms;
+  player.step++;
+}
+
+// ---------------- what is on screen ----------------
+// Priority: test pattern > animation > Note > clock
+unsigned long lastClockDraw = 0, lastRandomAnim = 0, testUntil = 0, lastOverlayDraw = 0;
+bool testActive = false, overlayWas = false;
+bool serviceInfo(); void drawInfo(); void endInfo(); bool infoShowing(); void redirectHome();
+// =====================================================================
+//  v1.2 features: scorekeeper, timers, live info, Home Assistant, Wi-Fi setup, updates
+// =====================================================================
+
+// ---------------- small helpers ----------------
+String fmtScore(int64_t v) {            // 12345678 -> "12,345,678"
+  bool neg = v < 0; uint64_t u = neg ? -v : v;
+  char digits[24]; int n = 0;
+  do { digits[n++] = '0' + u % 10; u /= 10; } while (u && n < 20);
+  String s = neg ? "-" : "";
+  for (int i = n - 1; i >= 0; i--) { s += digits[i]; if (i && i % 3 == 0) s += ','; }
+  return s;
+}
+int64_t parseScore(const String& s) {   // accepts "12,345,678" or "12345678"
+  int64_t v = 0; bool any = false;
+  for (size_t i = 0; i < s.length(); i++) { char c = s[i]; if (c >= '0' && c <= '9') { v = v * 10 + (c - '0'); any = true; if (v > 999999999999LL) break; } }
+  return any ? v : -1;
+}
+String upperAscii(const String& in, size_t maxLen) {   // panel font: plain ASCII, upper case
+  String o;
+  for (size_t i = 0; i < in.length() && o.length() < maxLen; i++) {
+    char c = in[i];
+    if (c >= 'a' && c <= 'z') c -= 32;
+    if (c >= 32 && c < 127) o += c;
+  }
+  return o;
+}
+String jsonEsc(const String& s) { String o = s; o.replace("\\", "\\\\"); o.replace("\"", "\\\""); return o; }
+// Text in the info palette, size 1 (6 px per character). align: 0 left, 1 centre, 2 right
+void infoText(const String& s, int x, int y, uint8_t colour, int align = 0, int size = 1) {
+  int w = (int)s.length() * 6 * size - size;
+  if (align == 1) x = (W - w) / 2; else if (align == 2) x = W - w - x;
+  canvas.setTextSize(size); canvas.setTextColor(colour); canvas.setCursor(x, y); canvas.print(s);
+}
+
+// ---------------- feature switches ----------------
+bool featScore, featTimer, featWeather, featNews, featFootball, featTrains, featCountdown, featMqtt;
+bool guestPages;          // scorekeeper/timer/message pages need no password
+int  infoEveryMin;        // show the next live-info screen every N minutes on the clock (0 = only on request)
+int  infoSecs;            // seconds each info screen stays up
+uint8_t colUp, colOther;  // scoreboard colours (NOTE_PAL index)
+// Live info settings
+String wxLat, wxLon, wxPlace;
+String newsUrl;
+String fbKey, fbTeam;     // football-data.org token + team id
+String trKey, trFrom, trTo, trBase;   // Rail Data Marketplace key, station CRS codes, API base
+String cdName, cdDate;    // countdown to a date (YYYY-MM-DD)
+// Home Assistant (MQTT)
+String mqHost, mqUser, mqPass; int mqPort;
+// Updates
+String updateUrl; bool updateVerify;
+extern bool autoUpdate;
+// Admin password + Wi-Fi (set in the setup hotspot)
+String adminPass, wifiSsid, wifiPass;
+
+void loadFeatures() {
+  prefs.begin("runboard", true);
+  featScore    = prefs.getBool("fScore", true);
+  featTimer    = prefs.getBool("fTimer", true);
+  featWeather  = prefs.getBool("fWx", false);
+  featNews     = prefs.getBool("fNews", false);
+  featFootball = prefs.getBool("fFoot", false);
+  featTrains   = prefs.getBool("fTrain", false);
+  featCountdown= prefs.getBool("fCount", false);
+  featMqtt     = prefs.getBool("fMqtt", false);
+  guestPages   = prefs.getBool("guest", false);
+  infoMono     = prefs.getBool("imono", false);
+  infoEveryMin = prefs.getInt("ievery", 2);
+  infoSecs     = prefs.getInt("isecs", 10);
+  colUp        = prefs.getInt("colUp", P_TEXT);
+  colOther     = prefs.getInt("colOther", P_RED);
+  wxLat        = prefs.getString("wxLat", "51.51");
+  wxLon        = prefs.getString("wxLon", "-0.13");
+  wxPlace      = prefs.getString("wxPlace", "LONDON");
+  newsUrl      = prefs.getString("newsUrl", "https://feeds.bbci.co.uk/news/rss.xml");
+  fbKey        = prefs.getString("fbKey", "");
+  fbTeam       = prefs.getString("fbTeam", "57");
+  trKey        = prefs.getString("trKey", "");
+  trFrom       = prefs.getString("trFrom", "");
+  trTo         = prefs.getString("trTo", "");
+  trBase       = prefs.getString("trBase", "https://api1.raildata.org.uk/1010-live-departure-board-dep1_2/LDBWS/api/20220120");
+  cdName       = prefs.getString("cdName", "CHRISTMAS");
+  cdDate       = prefs.getString("cdDate", "2026-12-25");
+  mqHost       = prefs.getString("mqHost", "homeassistant.local");
+  mqPort       = prefs.getInt("mqPort", 1883);
+  mqUser       = prefs.getString("mqUser", "");
+  mqPass       = prefs.getString("mqPass", "");
+  updateUrl    = prefs.getString("updUrl", DEFAULT_UPDATE_URL);
+  updateVerify = prefs.getBool("updVerify", true);
+  autoUpdate   = prefs.getBool("autoUpd", true);
+  adminPass    = prefs.getString("apass", ADMIN_PASS);
+  wifiSsid     = prefs.getString("wssid", "");
+  wifiPass     = prefs.getString("wpass", "");
+  prefs.end();
+  if (colUp >= P_COUNT || colUp == P_OFF) colUp = P_TEXT;
+  if (colOther >= P_COUNT || colOther == P_OFF) colOther = P_RED;
+}
+void saveFeatures() {
+  prefs.begin("runboard", false);
+  prefs.putBool("fScore", featScore);   prefs.putBool("fTimer", featTimer);
+  prefs.putBool("fWx", featWeather);    prefs.putBool("fNews", featNews);
+  prefs.putBool("fFoot", featFootball); prefs.putBool("fTrain", featTrains);
+  prefs.putBool("fCount", featCountdown); prefs.putBool("fMqtt", featMqtt);
+  prefs.putBool("guest", guestPages);   prefs.putBool("imono", infoMono);
+  prefs.putInt("ievery", infoEveryMin); prefs.putInt("isecs", infoSecs);
+  prefs.putInt("colUp", colUp);         prefs.putInt("colOther", colOther);
+  prefs.putString("wxLat", wxLat); prefs.putString("wxLon", wxLon); prefs.putString("wxPlace", wxPlace);
+  prefs.putString("newsUrl", newsUrl);
+  prefs.putString("fbKey", fbKey); prefs.putString("fbTeam", fbTeam);
+  prefs.putString("trKey", trKey); prefs.putString("trFrom", trFrom); prefs.putString("trTo", trTo); prefs.putString("trBase", trBase);
+  prefs.putString("cdName", cdName); prefs.putString("cdDate", cdDate);
+  prefs.putString("mqHost", mqHost); prefs.putInt("mqPort", mqPort); prefs.putString("mqUser", mqUser); prefs.putString("mqPass", mqPass);
+  prefs.putString("updUrl", updateUrl); prefs.putBool("updVerify", updateVerify);
+  prefs.putBool("autoUpd", autoUpdate);
+  prefs.end();
+}
+void saveCredentials() {
+  prefs.begin("runboard", false);
+  prefs.putString("apass", adminPass); prefs.putString("wssid", wifiSsid); prefs.putString("wpass", wifiPass);
+  prefs.end();
+}
+
+// ---------------- what owns the screen ----------------
+// Priority: test > timer alarm > animation > scoreboard > running timer > Note > live info > clock.
+// A message that arrives while the scoreboard or a timer is showing pops up for POPUP_MS.
+const unsigned long POPUP_MS = 15000;
+unsigned long popupUntil = 0; bool popupOn = false;
+bool popupActive() { return popupOn && (long)(millis() - popupUntil) < 0; }
+bool scoreOnScreen();
+bool timerOnScreen();
+bool timerAlarmOn();
+bool overlayActive() { return scoreOnScreen() || timerOnScreen(); }
+bool noteOnTop() { return !timerAlarmOn() && (!overlayActive() || popupActive()); }
+void mqttStateChanged();
+
+// ---------------- scorekeeper ----------------
+struct Game {
+  bool active = false, over = false;
+  int players = 1, up = 0, ball = 1, balls = 3;
+  int64_t score[4] = {0, 0, 0, 0};
+  String ini[4];
+  String machine;
+  bool madeTable[4] = {false, false, false, false};
+  unsigned long overAt = 0, lastTouch = 0;
+} game;
+const unsigned long GAME_OVER_SHOW_MS = 60000;           // final scores stay up for a minute
+const unsigned long GAME_IDLE_MS = 3UL * 3600UL * 1000UL; // abandoned games end after 3 hours
+bool scoreDirty = false;
+
+struct HiScore { char ini[4]; char mach[24]; int64_t score; uint32_t when; };
+const int HS_MAX = 40, HS_PER_MACHINE = 5;
+HiScore hiscores[HS_MAX]; int hsCount = 0;
+
+void loadHiScores() {
+  prefs.begin("runboard", true);
+  size_t n = prefs.getBytesLength("hiscores");
+  if (n % sizeof(HiScore) == 0 && n <= sizeof(hiscores)) { prefs.getBytes("hiscores", hiscores, n); hsCount = n / sizeof(HiScore); }
+  prefs.end();
+}
+void saveHiScores() {
+  prefs.begin("runboard", false);
+  if (hsCount) prefs.putBytes("hiscores", hiscores, hsCount * sizeof(HiScore)); else prefs.remove("hiscores");
+  prefs.end();
+}
+String machineKey(const String& m) { return upperAscii(m, 23); }
+// Adds a score if it makes that machine's top 5. Returns its place (1..5) or 0.
+int addHiScore(const String& ini, const String& machine, int64_t score) {
+  if (score <= 0) return 0;
+  String mk = machineKey(machine);
+  int better = 0, have = 0, lowest = -1;
+  for (int i = 0; i < hsCount; i++) if (mk == hiscores[i].mach) {
+    have++; if (hiscores[i].score >= score) better++;
+    if (lowest < 0 || hiscores[i].score < hiscores[lowest].score) lowest = i;
+  }
+  if (better >= HS_PER_MACHINE) return 0;
+  int slot;
+  if (have >= HS_PER_MACHINE) slot = lowest;           // push out this machine's lowest
+  else if (hsCount < HS_MAX) slot = hsCount++;
+  else {                                               // table full: drop the oldest entry
+    slot = 0; for (int i = 1; i < hsCount; i++) if (hiscores[i].when < hiscores[slot].when) slot = i;
+  }
+  HiScore& h = hiscores[slot];
+  memset(&h, 0, sizeof(h));
+  strncpy(h.ini, upperAscii(ini, 3).c_str(), 3);
+  strncpy(h.mach, mk.c_str(), 23);
+  h.score = score; h.when = (uint32_t)time(nullptr);
+  return better + 1;
+}
+// Indexes of one machine's scores, best first
+std::vector<int> machineScores(const String& machine) {
+  std::vector<int> v; String mk = machineKey(machine);
+  for (int i = 0; i < hsCount; i++) if (mk == hiscores[i].mach) v.push_back(i);
+  std::sort(v.begin(), v.end(), [](int a, int b) { return hiscores[a].score > hiscores[b].score; });
+  return v;
+}
+void clearHiScores(const String& machine) {
+  String mk = machineKey(machine); int j = 0;
+  for (int i = 0; i < hsCount; i++) if (machine.length() && !(mk == hiscores[i].mach)) hiscores[j++] = hiscores[i];   // empty name = clear all
+  hsCount = j; saveHiScores();
+}
+
+bool scoreOnScreen() {
+  if (!featScore) return false;
+  if (game.active) return true;
+  return game.over && (long)(millis() - game.overAt) < (long)GAME_OVER_SHOW_MS;
+}
+
+void drawScore() {
+  canvas.fillScreen(0);
+  int n = game.players;
+  bool big = n == 1 && fmtScore(game.score[0]).length() <= 10;
+  String head;
+  if (game.over) head = "GAME OVER";
+  else head = "BALL " + String(game.ball) + "/" + String(game.balls);
+  String mach = upperAscii(game.machine, 21);
+  if (big) {
+    infoText(head, 0, 0, P_ORANGE, 0);
+    if (mach.length() && (int)(mach.length() + head.length()) < 21) infoText(mach, 0, 0, P_DIMRED, 2);
+    infoText(fmtScore(game.score[0]), 0, 12, game.madeTable[0] ? P_GREEN : colUp, 1, 2);
+    if (game.over && game.madeTable[0]) infoText("HIGH SCORE!", 0, 0, P_GREEN, 2);
+  } else {
+    int y = 0;
+    if (n < 4) {                                         // header line when there is room
+      infoText(head, 0, 0, P_ORANGE, 0);
+      if (mach.length() && (int)(mach.length() + head.length()) < 20) infoText(mach, 0, 0, P_DIMRED, 2);
+      y = 8;
+    }
+    for (int p = 0; p < n; p++, y += 8) {
+      bool isUp = !game.over && p == game.up;
+      uint8_t c = game.over ? (game.madeTable[p] ? P_GREEN : colOther) : (isUp ? colUp : colOther);
+      String left = String(isUp ? ">" : (game.over && game.madeTable[p] ? "*" : " ")) + upperAscii(game.ini[p], 3);
+      infoText(left, 0, y, c, 0);
+      infoText(fmtScore(game.score[p]), 0, y, c, 2);
+    }
+  }
+  present(true, true);
+}
+
+void newGame(int players, int balls, const String& machine, const String inits[4]) {
+  game = Game();
+  game.active = true; game.players = constrain(players, 1, 4); game.balls = constrain(balls, 1, 9);
+  game.machine = machine; game.lastTouch = millis();
+  for (int i = 0; i < 4; i++) game.ini[i] = inits[i].length() ? upperAscii(inits[i], 3) : String("P") + String(i + 1);
+  stopAnimation(); testActive = false; scoreDirty = true;
+}
+void nextPlayer() {
+  if (!game.active) return;
+  game.up++;
+  if (game.up >= game.players) { game.up = 0; game.ball++; }
+  if (game.ball > game.balls) game.ball = game.balls;   // stays on the last ball until "Game over"
+  game.lastTouch = millis(); scoreDirty = true;
+}
+void endGame(bool record) {
+  if (!game.active) return;
+  game.active = false;
+  if (record) {
+    for (int p = 0; p < game.players; p++) game.madeTable[p] = addHiScore(game.ini[p], game.machine, game.score[p]) > 0;
+    saveHiScores();
+    game.over = true; game.overAt = millis();
+  } else game.over = false;
+  scoreDirty = true;
+}
+
+// ---------------- timers ----------------
+struct Timer { bool running = false, paused = false; unsigned long endAt = 0, left = 0; String label; } timer;
+unsigned long alarmUntil = 0; bool alarmOn = false; String alarmLabel;
+const unsigned long ALARM_MS = 30000;
+bool timerOnScreen() { return featTimer && timer.running; }
+bool timerAlarmOn() { return alarmOn && (long)(millis() - alarmUntil) < 0; }
+unsigned long timerLeftMs() {
+  if (!timer.running) return 0;
+  if (timer.paused) return timer.left;
+  long l = (long)(timer.endAt - millis()); return l > 0 ? l : 0;
+}
+// "5" = 5 min, "5:30" = 5 min 30 s, "1:00:00" = 1 hour. Returns seconds, 0 if not understood.
+long parseDuration(const String& s) {
+  long parts[3] = {0, 0, 0}; int n = 0; bool any = false;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c >= '0' && c <= '9') { parts[n] = parts[n] * 10 + (c - '0'); any = true; if (parts[n] > 100000) return 0; }
+    else if (c == ':' || c == '.') { if (++n > 2) return 0; }
+    else if (c != ' ') return 0;
+  }
+  if (!any) return 0;
+  long t = n == 0 ? parts[0] * 60 : n == 1 ? parts[0] * 60 + parts[1] : parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return min(t, 24L * 3600);
+}
+String fmtClock(unsigned long secs) {
+  char b[12]; unsigned long h = secs / 3600, m = secs / 60 % 60, s = secs % 60;
+  if (h) snprintf(b, sizeof(b), "%lu:%02lu:%02lu", h, m, s); else snprintf(b, sizeof(b), "%lu:%02lu", m, s);
+  return b;
+}
+void startTimer(long secs, const String& label) {
+  if (secs <= 0) return;
+  timer.running = true; timer.paused = false; timer.endAt = millis() + secs * 1000UL; timer.label = upperAscii(label, 21);
+  alarmOn = false; stopAnimation(); testActive = false; mqttStateChanged();
+}
+void stopTimer() { timer.running = false; alarmOn = false; mqttStateChanged(); }
+void pauseTimer() {
+  if (!timer.running) return;
+  if (timer.paused) { timer.paused = false; timer.endAt = millis() + timer.left; }
+  else { timer.left = timerLeftMs(); timer.paused = true; }
+}
+void drawTimer() {
+  canvas.fillScreen(0);
+  unsigned long secs = (timerLeftMs() + 999) / 1000;
+  String t = fmtClock(secs);
+  bool small = t.length() > 7;
+  int size = small ? 2 : 3;
+  bool blinkOff = timer.paused && (millis() / 500) % 2;
+  if (!blinkOff) infoText(t, 0, timer.label.length() ? 0 : 4, secs <= 10 ? P_RED : colUp, 1, size);
+  if (timer.label.length()) infoText(timer.label, 0, 24, P_ORANGE, 1);
+  present(true, true);
+}
+void drawAlarm() {
+  canvas.fillScreen(0);
+  bool on = (millis() / 400) % 2;
+  if (on) { canvas.fillRect(0, 0, W, H, P_RED); }
+  infoText("TIME'S UP", 0, 4, on ? P_OFF : P_TEXT, 1, 2);
+  infoText(alarmLabel.length() ? alarmLabel : String(""), 0, 23, on ? P_OFF : P_ORANGE, 1);
+  present(true, true);
+}
+void serviceTimer() {
+  if (timer.running && !timer.paused && timerLeftMs() == 0) {
+    timer.running = false; alarmOn = true; alarmUntil = millis() + ALARM_MS; alarmLabel = timer.label;
+    stopAnimation(); mqttStateChanged();
+  }
+}
+
+// ---------------- live info ----------------
+struct Weather { bool ok = false; float temp = 0, hi = 0, lo = 0, wind = 0; int code = 0, rain = 0; } wx;
+std::vector<String> headlines;
+struct Footy { bool ok = false; String last, lastWhen, next, nextWhen; } footy;
+struct Train { String std, dest, etd, plat; };
+std::vector<Train> trains; String trainStation; bool trainsOk = false;
+String errWx, errNews, errFoot, errTrain;    // last problem, shown on the settings page
+unsigned long nextWx = 0, nextNews = 0, nextFoot = 0, nextTrain = 0;
+
+const char* wmoText(int c) {
+  if (c == 0) return "CLEAR";
+  if (c <= 2) return "PARTLY CLOUDY";
+  if (c == 3) return "CLOUDY";
+  if (c == 45 || c == 48) return "FOG";
+  if (c >= 51 && c <= 57) return "DRIZZLE";
+  if (c >= 61 && c <= 67) return c >= 65 ? "HEAVY RAIN" : "RAIN";
+  if (c >= 71 && c <= 77) return "SNOW";
+  if (c >= 80 && c <= 82) return "SHOWERS";
+  if (c == 85 || c == 86) return "SNOW SHOWERS";
+  if (c >= 95) return "THUNDER";
+  return "";
+}
+// Open-Meteo forecast JSON -> wx
+bool parseWeather(JsonDocument& d) {
+  if (!d["current"].is<JsonObject>()) return false;
+  wx.temp = d["current"]["temperature_2m"] | 0.0f;
+  wx.code = d["current"]["weather_code"] | 0;
+  wx.wind = d["current"]["wind_speed_10m"] | 0.0f;
+  wx.hi   = d["daily"]["temperature_2m_max"][0] | 0.0f;
+  wx.lo   = d["daily"]["temperature_2m_min"][0] | 0.0f;
+  wx.rain = d["daily"]["precipitation_probability_max"][0] | 0;
+  wx.ok = true; return true;
+}
+// football-data.org /v4/teams/{id}/matches -> footy (last finished + next scheduled)
+String tla(JsonVariantConst t) {
+  const char* s = t["tla"] | (const char*)nullptr;
+  if (s && *s) return s;
+  const char* n = t["shortName"] | (const char*)nullptr;
+  if (!n) n = t["name"] | "?";
+  return upperAscii(String(n), 10);
+}
+String whenText(const char* iso, bool withTime) {   // "2026-12-20T15:00:00Z" -> "SAT 20 DEC 15:00" (UK time)
+  if (!iso || strlen(iso) < 16) return "";
+  struct tm t = {}; t.tm_year = atoi(iso) - 1900; t.tm_mon = atoi(iso + 5) - 1; t.tm_mday = atoi(iso + 8);
+  t.tm_hour = atoi(iso + 11); t.tm_min = atoi(iso + 14);
+  // timegm is not on every core: build UTC time by hand
+  static const int cum[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  int y = t.tm_year + 1900; long days = (y - 1970) * 365L + (y - 1969) / 4 + cum[t.tm_mon] + t.tm_mday - 1;
+  if (t.tm_mon > 1 && y % 4 == 0) days++;
+  time_t utc = days * 86400L + t.tm_hour * 3600L + t.tm_min * 60L;
+  struct tm l; localtime_r(&utc, &l);
+  char b[24]; strftime(b, sizeof(b), withTime ? "%a %d %b %H:%M" : "%a %d %b", &l);
+  for (char* p = b; *p; p++) *p = toupper(*p);
+  return b;
+}
+bool parseFootball(JsonDocument& d) {
+  if (!d["matches"].is<JsonArray>()) return false;
+  footy = Footy();
+  JsonArray m = d["matches"].as<JsonArray>();
+  for (JsonVariant x : m) {
+    String st = x["status"] | "";
+    if (st == "FINISHED") {
+      footy.last = tla(x["homeTeam"]) + " " + String(x["score"]["fullTime"]["home"] | 0) + "-" + String(x["score"]["fullTime"]["away"] | 0) + " " + tla(x["awayTeam"]);
+      footy.lastWhen = whenText(x["utcDate"] | "", false);
+    } else if (footy.next.length() == 0 && (st == "SCHEDULED" || st == "TIMED" || st == "IN_PLAY" || st == "PAUSED")) {
+      if (st == "IN_PLAY" || st == "PAUSED") {
+        footy.next = tla(x["homeTeam"]) + " " + String(x["score"]["fullTime"]["home"] | 0) + "-" + String(x["score"]["fullTime"]["away"] | 0) + " " + tla(x["awayTeam"]);
+        footy.nextWhen = "LIVE";
+      } else {
+        footy.next = tla(x["homeTeam"]) + " V " + tla(x["awayTeam"]);
+        footy.nextWhen = whenText(x["utcDate"] | "", true);
+      }
+    }
+  }
+  footy.ok = footy.last.length() || footy.next.length();
+  return footy.ok;
+}
+// Rail Data Marketplace Live Departure Board JSON -> trains
+bool parseTrains(JsonDocument& d) {
+  trains.clear();
+  trainStation = upperAscii(String(d["locationName"] | ""), 21);
+  JsonArray s = d["trainServices"].as<JsonArray>();
+  for (JsonVariant x : s) {
+    if (trains.size() >= 3) break;
+    Train t;
+    t.std  = x["std"] | "";
+    t.etd  = x["etd"] | "";
+    t.plat = x["platform"] | "";
+    t.dest = upperAscii(String(x["destination"][0]["locationName"] | "?"), 21);
+    trains.push_back(t);
+  }
+  trainsOk = !d["locationName"].isNull();
+  return trainsOk;
+}
+// RSS: collect the <title> of each <item>. readByte() returns -1 at the end.
+String decodeEntities(String s) {
+  s.replace("<![CDATA[", ""); s.replace("]]>", "");
+  s.replace("&amp;", "&"); s.replace("&quot;", "\""); s.replace("&#39;", "'"); s.replace("&apos;", "'");
+  s.replace("&lt;", "<"); s.replace("&gt;", ">");
+  // common UTF-8 punctuation -> ASCII
+  s.replace("\xE2\x80\x98", "'"); s.replace("\xE2\x80\x99", "'"); s.replace("\xE2\x80\x9C", "\""); s.replace("\xE2\x80\x9D", "\"");
+  s.replace("\xE2\x80\x93", "-"); s.replace("\xE2\x80\x94", "-"); s.replace("\xC2\xA3", "L"); s.replace("\xE2\x80\xA6", "...");
+  return upperAscii(s, 200);
+}
+template <class F> void parseRss(F readByte, std::vector<String>& out, size_t maxItems) {
+  out.clear();
+  String tag; bool inItem = false, inTitle = false; String title;
+  int c; long guard = 0;
+  while ((c = readByte()) >= 0 && out.size() < maxItems && guard++ < 400000) {
+    if (c == '<') {
+      // read the tag name up to '>' (CDATA sections are kept as text)
+      String t = "<"; int d;
+      while ((d = readByte()) >= 0) { t += (char)d; if (d == '>' && !(t.startsWith("<![CDATA[") && !t.endsWith("]]>"))) break; if (t.length() > 2000) break; }
+      if (t.startsWith("<![CDATA[")) { if (inTitle) title += t; continue; }
+      if (t.startsWith("<item")) inItem = true;
+      else if (t.startsWith("</item")) inItem = false;
+      else if (inItem && t.startsWith("<title")) { inTitle = true; title = ""; }
+      else if (inItem && t.startsWith("</title")) { inTitle = false; String h = decodeEntities(title); h.trim(); if (h.length()) out.push_back(h); }
+    } else if (inTitle && title.length() < 400) title += (char)c;
+  }
+}
+
+void showCurrent() {
+  if (timerAlarmOn()) drawAlarm();
+  else if (overlayActive() && !popupActive()) { if (scoreOnScreen()) drawScore(); else drawTimer(); }
+  else if (noteMode) drawNote();
+  else if (infoShowing()) drawInfo();
+  else { lastClockDraw = millis(); drawClock(); }
+}
+
+void armHold() {           // (re)start the hold timer; hold 0 = stay on the Note
+  holdArmed = holdMin > 0; holdStart = millis(); holdMs = (unsigned long)holdMin * 60000UL;
+}
+void enterNote() {         // like vesta_emu.py enter_note(): show the last message, timer untouched
+  if (noteMode) return;
+  noteMode = true; stopAnimation(); testActive = false;
+  revealing = flipping = false; memset(seam, 0, sizeof(seam));
+  memcpy(shown, board, sizeof(shown));
+  drawNote();
+}
+void exitNote() {          // back to the normal display (clock + animations), last message kept
+  holdArmed = false;
+  if (!noteMode) return;
+  noteMode = false; revealing = flipping = false;
+  lastRandomAnim = millis();
+  if (!player.active && !testActive) showCurrent();
+}
+void toggleNote() { if (noteMode) exitNote(); else { enterNote(); armHold(); } }
+
+// A new message: switch to the Note, run the transition, restart the hold timer
+void showMessage(const uint8_t msg[ROWS][COLS], const String& strategy, int stepMs, int stepSize) {
+  bool wasNote = noteMode;
+  memcpy(board, msg, sizeof(board));
+  stopAnimation(); testActive = false;
+  noteMode = true;
+  if (!wasNote) memset(shown, 0, sizeof(shown));      // coming from the clock: build up from blank tiles
+  revealing = flipping = false; memset(seam, 0, sizeof(seam));
+  if (strategy.length() && setupStrategy(strategy)) {
+    revealing = true; revealed = 0;
+    revealStepMs = max(stepMs, 40); revealStepSize = max(stepSize, 1);
+    nextReveal = millis();
+  } else if (strategy.length() == 0 && flipEffect) {
+    startFlips();
+  } else {
+    memcpy(shown, board, sizeof(shown));
+  }
+  armHold();
+  if (overlayActive()) { popupOn = true; popupUntil = millis() + POPUP_MS; }   // pops up over the scoreboard/timer
+  if (infoShowing()) endInfo();
+  drawNote();
+  mqttStateChanged();
+}
+
+void serviceDisplay() {
+  if (testActive) { if ((long)(millis() - testUntil) < 0) return; testActive = false; showCurrent(); }
+  serviceTimer();
+  if (timerAlarmOn()) { if (millis() - lastOverlayDraw >= 100) { lastOverlayDraw = millis(); drawAlarm(); } return; }
+  if (alarmOn) { alarmOn = false; showCurrent(); }                 // alarm just finished
+  if (noteMode && holdArmed && millis() - holdStart >= holdMs) exitNote();
+  if (player.active) return;
+  if (popupOn && !popupActive()) { popupOn = false; showCurrent(); }
+  if (featScore && game.active && millis() - game.lastTouch > GAME_IDLE_MS) endGame(false);
+  bool ov = overlayActive();
+  if (overlayWas && !ov) { overlayWas = false; mqttStateChanged(); showCurrent(); }
+  overlayWas = ov;
+  if (ov && !popupActive()) {
+    if (infoShowing()) endInfo();
+    if (scoreOnScreen()) { if (scoreDirty || millis() - lastOverlayDraw >= 1000) { scoreDirty = false; lastOverlayDraw = millis(); drawScore(); } }
+    else if (millis() - lastOverlayDraw >= 200) { lastOverlayDraw = millis(); drawTimer(); }
+    return;
+  }
+  if (noteMode) { serviceReveal(); serviceFlips(); return; }
+  if (serviceInfo()) return;
+  if (millis() - lastClockDraw >= 500) { lastClockDraw = millis(); drawClock(); }
+  if (animEveryMin > 0 && sdOk && enabledAnims.size() &&
+      millis() - lastRandomAnim >= (unsigned long)animEveryMin * 60000UL) {
+    lastRandomAnim = millis();
+    startAnimation(enabledAnims[esp_random() % enabledAnims.size()]);
+  }
+}
+
+// ---------------- Local API (port 7000) ----------------
+void apiSend(int code, const String& json) { api.send(code, "application/json", json); }
+bool apiAuthorised() {
+  if (apiKey.length() == 0 || api.header("X-Vestaboard-Local-Api-Key") == apiKey) return true;
+  apiSend(401, "{\"error\":\"unauthorized\"}");
+  return false;
+}
+String boardJson() {
+  String s = "[";
+  for (int r = 0; r < ROWS; r++) {
+    s += r ? ",[" : "[";
+    for (int c = 0; c < COLS; c++) { if (c) s += ","; s += String(board[r][c]); }
+    s += "]";
+  }
+  return s + "]";
+}
+// Exactly 3 rows of 15 whole numbers 0..71, like valid() in vesta_emu.py
+bool validBoard(JsonVariantConst v, uint8_t out[ROWS][COLS]) {
+  if (!v.is<JsonArrayConst>()) return false;
+  JsonArrayConst rows = v.as<JsonArrayConst>();
+  if (rows.size() != (size_t)ROWS) return false;
+  int r = 0;
+  for (JsonVariantConst row : rows) {
+    if (!row.is<JsonArrayConst>()) return false;
+    JsonArrayConst cells = row.as<JsonArrayConst>();
+    if (cells.size() != (size_t)COLS) return false;
+    int c = 0;
+    for (JsonVariantConst x : cells) {
+      if (!x.is<int>() || x.is<bool>()) return false;
+      int k = x.as<int>();
+      if (k < 0 || k > 71) return false;
+      out[r][c++] = (uint8_t)k;
+    }
+    r++;
+  }
+  return true;
+}
+
+void apiGetMessage() { if (apiAuthorised()) apiSend(200, boardJson()); }
+
+void apiPostMessage() {
+  JsonDocument doc;
+  String body = api.arg("plain");
+  if (body.length()) {
+    DeserializationError e = deserializeJson(doc, body);
+    if (e) { apiSend(400, "{\"error\":\"bad json\"}"); return; }
+  }
+  if (!apiAuthorised()) return;
+  JsonVariantConst root = doc.as<JsonVariantConst>(), chars = root;
+  String strategy = ""; int stepMs = 0, stepSize = 1;
+  if (root.is<JsonObjectConst>()) {
+    chars = root["characters"];
+    if (root["strategy"].is<const char*>()) strategy = root["strategy"].as<const char*>();
+    stepMs = root["step_interval_ms"] | 0;
+    stepSize = root["step_size"] | 1;
+  }
+  uint8_t msg[ROWS][COLS];
+  if (!validBoard(chars, msg)) { apiSend(400, "{\"error\":\"expected 3x15 array of codes 0-71\"}"); return; }
+  showMessage(msg, strategy, stepMs, stepSize);
+  apiSend(201, "{\"message\":\"ok\"}");
+}
+
+void apiEnablement() {
+  JsonDocument d; d["message"] = "Local API enabled"; d["apiKey"] = apiKey.length() ? apiKey : String("runboard-emulator");
+  String out; serializeJson(d, out); apiSend(200, out);
+}
+
+void apiMode() {   // {"mode":"note"|"dmd"|"toggle"}  (no key needed, as in vesta_emu.py)
+  JsonDocument doc;
+  if (deserializeJson(doc, api.arg("plain"))) { apiSend(400, "{\"error\":\"bad json\"}"); return; }
+  String mode = doc["mode"].is<const char*>() ? String(doc["mode"].as<const char*>()) : String("");
+  if (mode == "note") enterNote();
+  else if (mode == "dmd") exitNote();
+  else if (mode == "toggle") toggleNote();
+  apiSend(200, noteMode ? "{\"note_mode\":true}" : "{\"note_mode\":false}");
+}
+
+// Text -> 3 x 15 codes (word wrap, '|' or newline = new line, centred). Used by the extras only.
+void textToBoard(const String& text, uint8_t out[ROWS][COLS]) {
+  memset(out, 0, ROWS * COLS);
+  std::vector<String> lines; String line = "", word = "";
+  auto flushWord = [&]() {
+    if (!word.length()) return;
+    if (line.length() && line.length() + 1 + word.length() > (size_t)COLS) { lines.push_back(line); line = ""; }
+    if (line.length()) line += ' ';
+    line += word; word = "";
+  };
+  for (size_t i = 0; i <= text.length(); i++) {
+    char ch = i < text.length() ? text[i] : '\n';
+    if (ch == '\n' || ch == '|') { flushWord(); lines.push_back(line); line = ""; }
+    else if (ch == ' ') flushWord();
+    else if (ch != '\r') word += ch;
+  }
+  while (lines.size() && !lines.back().length()) lines.pop_back();
+  int n = min((int)lines.size(), ROWS), top = (ROWS - n) / 2;
+  for (int r = 0; r < n; r++) {
+    String& L = lines[r]; int len = min((int)L.length(), COLS), left = (COLS - len) / 2;
+    for (int c = 0; c < len; c++) out[top + r][left + c] = charToCode(L[c]);
+  }
+}
+
+void apiPostText() {
+  if (!apiAuthorised()) return;
+  uint8_t msg[ROWS][COLS]; textToBoard(api.arg("plain"), msg);
+  showMessage(msg, "", 0, 1);
+  apiSend(201, boardJson());
+}
+void apiPostAnimation() {
+  if (!apiAuthorised()) return;
+  JsonDocument doc; deserializeJson(doc, api.arg("plain"));
+  int idx = -1;
+  if (doc["index"].is<int>()) idx = doc["index"].as<int>();
+  if (doc["name"].is<const char*>()) idx = findAnimByName(String(doc["name"].as<const char*>()));
+  if (idx < 1 || !startAnimation(idx)) { apiSend(404, "{\"error\":\"animation not found\"}"); return; }
+  apiSend(201, String("{\"ok\":true,\"index\":") + idx + "}");
+}
+void apiNotFound() { apiSend(404, "{\"error\":\"not found\"}"); }
+
+// ---------------- settings web page (port 80) ----------------
+bool adminOk() {
+  if (server.authenticate(ADMIN_USER, adminPass.c_str())) return true;
+  server.requestAuthentication(); return false;
+}
+String esc(const String& s) { String o = s; o.replace("&", "&amp;"); o.replace("<", "&lt;"); o.replace("\"", "&quot;"); return o; }
+
+String cmodeOpt(int m, const char* label) { return "<option value=" + String(m) + (colourMode == m ? " selected" : "") + ">" + label + "</option>"; }
+String mhzOpt(int m) { return "<option value=" + String(m) + (clkMHz == m ? " selected" : "") + ">" + String(m) + " MHz</option>"; }
+String blankOpts() { String o; for (int i = 1; i <= 8; i++) o += "<option value=" + String(i) + (latBlank == i ? " selected" : "") + ">" + String(i) + "</option>"; return o; }
+
+// ---------------- fetching from the internet ----------------
+// HTTP/1.0 so the body is never "chunked" and can be streamed straight into the parsers.
+template <class F> int httpGet(const String& url, F body, const char* hName = nullptr, const String& hVal = "", bool verify = false) {
+  HTTPClient http;
+  WiFiClient plain; WiFiClientSecure tls;
+  bool isTls = url.startsWith("https://");
+  if (isTls) { if (verify) tls.setCACert(UPDATE_ROOT_CAS); else tls.setInsecure(); }
+  http.setTimeout(8000);
+  http.useHTTP10(true);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  bool ok = isTls ? http.begin(tls, url) : http.begin(plain, url);
+  if (!ok) return -100;
+  http.setUserAgent("Runboard/" FW_VERSION);
+  if (hName) http.addHeader(hName, hVal);
+  int code = http.GET();
+  if (code == 200) body(http);
+  http.end();
+  return code;
+}
+String httpErr(int code) {
+  if (code == -100) return "bad address";
+  if (code < 0) return "no connection (" + String(code) + ")";
+  if (code == 401 || code == 403) return "key refused (HTTP " + String(code) + ")";
+  return "HTTP " + String(code);
+}
+String nowText() { time_t n = time(nullptr); struct tm t; localtime_r(&n, &t); char b[12]; strftime(b, sizeof(b), "%H:%M", &t); return b; }
+
+void fetchWeather() {
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + wxLat + "&longitude=" + wxLon +
+               "&current=temperature_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+               "&timezone=Europe%2FLondon&forecast_days=1&wind_speed_unit=mph";
+  bool parsed = false;
+  int code = httpGet(url, [&](HTTPClient& h) { JsonDocument d; if (!deserializeJson(d, h.getStream())) parsed = parseWeather(d); });
+  errWx = code == 200 ? (parsed ? "" : "unexpected reply") : httpErr(code);
+  if (errWx.length() == 0) errWx = "ok at " + nowText();
+}
+void fetchNews() {
+  int code = httpGet(newsUrl, [&](HTTPClient& h) {
+    Stream& s = h.getStream(); s.setTimeout(4000);
+    parseRss([&]() -> int { uint8_t c; return s.readBytes(&c, 1) == 1 ? (int)c : -1; }, headlines, 8);
+  });
+  errNews = code == 200 ? (headlines.size() ? "ok at " + nowText() : String("no headlines found")) : httpErr(code);
+}
+void fetchFootball() {
+  if (!fbKey.length()) { errFoot = "needs a football-data.org key"; return; }
+  JsonDocument filter;
+  JsonObject m = filter["matches"].add<JsonObject>();
+  m["status"] = true; m["utcDate"] = true;
+  m["homeTeam"]["tla"] = true; m["homeTeam"]["shortName"] = true;
+  m["awayTeam"]["tla"] = true; m["awayTeam"]["shortName"] = true;
+  m["score"]["fullTime"] = true;
+  bool parsed = false;
+  int code = httpGet("https://api.football-data.org/v4/teams/" + fbTeam + "/matches", [&](HTTPClient& h) {
+    JsonDocument d; if (!deserializeJson(d, h.getStream(), DeserializationOption::Filter(filter))) parsed = parseFootball(d);
+  }, "X-Auth-Token", fbKey);
+  errFoot = code == 200 ? (parsed ? "ok at " + nowText() : String("no matches found")) : httpErr(code);
+}
+void fetchTrains() {
+  if (!trKey.length() || !trFrom.length()) { errTrain = "needs a Rail Data key and a station code"; return; }
+  String url = trBase + "/GetDepartureBoard/" + upperAscii(trFrom, 3) + "?numRows=3";
+  if (trTo.length()) url += "&filterCrs=" + upperAscii(trTo, 3) + "&filterType=to";
+  JsonDocument filter;
+  filter["locationName"] = true;
+  JsonObject s = filter["trainServices"].add<JsonObject>();
+  s["std"] = true; s["etd"] = true; s["platform"] = true; s["destination"][0]["locationName"] = true;
+  bool parsed = false;
+  int code = httpGet(url, [&](HTTPClient& h) {
+    JsonDocument d; if (!deserializeJson(d, h.getStream(), DeserializationOption::Filter(filter))) parsed = parseTrains(d);
+  }, "x-apikey", trKey);
+  errTrain = code == 200 ? (parsed ? "ok at " + nowText() : String("unexpected reply")) : httpErr(code);
+}
+
+// Countdown: days from today (UK date) to cdDate, -1 if not set or passed
+long daysFromCivil(int y, int m, int d) {   // days since 1970-01-01
+  y -= m <= 2; long era = (y >= 0 ? y : y - 399) / 400; long yoe = y - era * 400;
+  long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+long countdownDays() {
+  if (cdDate.length() < 10 || !timeValid()) return -1;
+  int y = cdDate.substring(0, 4).toInt(), m = cdDate.substring(5, 7).toInt(), d = cdDate.substring(8, 10).toInt();
+  if (y < 2000 || m < 1 || m > 12 || d < 1 || d > 31) return -1;
+  time_t n = time(nullptr); struct tm t; localtime_r(&n, &t);
+  long diff = daysFromCivil(y, m, d) - daysFromCivil(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  return diff >= 0 ? diff : -1;
+}
+
+bool wifiUp() { return WiFi.isConnected(); }
+bool liveBusyScreen();
+void serviceLiveFetch() {
+  if (!wifiUp() || !timeValid() || liveBusyScreen()) return;
+  unsigned long now = millis();
+  // one fetch per pass so the web pages stay responsive
+  if (featWeather && (long)(now - nextWx) >= 0)        { fetchWeather();  nextWx    = millis() + (wx.ok ? 15UL : 5UL) * 60000UL; return; }
+  if (featNews && (long)(now - nextNews) >= 0)         { fetchNews();     nextNews  = millis() + (headlines.size() ? 20UL : 5UL) * 60000UL; return; }
+  if (featFootball && (long)(now - nextFoot) >= 0)     { fetchFootball(); nextFoot  = millis() + (footy.ok ? 30UL : 10UL) * 60000UL; return; }
+  if (featTrains && (long)(now - nextTrain) >= 0)      { fetchTrains();   nextTrain = millis() + 2UL * 60000UL; return; }
+}
+void refetchAllSoon() { nextWx = nextNews = nextFoot = nextTrain = millis(); }
+
+// ---------------- live info screens ----------------
+enum { IP_WEATHER, IP_NEWS, IP_FOOT, IP_TRAINS, IP_COUNTDOWN, IP_N };
+const char* IP_NAMES[IP_N] = {"weather", "news", "football", "trains", "countdown"};
+int infoPage = -1;              // page on screen, -1 = none
+int infoNext = 0;               // next page in the rotation
+int infoQueue = 0;              // pages still to show after a "show now" request
+unsigned long infoStart = 0, lastInfoEnd = 0, lastInfoDraw = 0;
+int newsIdx = 0, newsShown = 0;
+
+bool infoShowing() { return infoPage >= 0; }
+bool infoAvailable(int p) {
+  switch (p) {
+    case IP_WEATHER:   return featWeather && wx.ok;
+    case IP_NEWS:      return featNews && headlines.size();
+    case IP_FOOT:      return featFootball && footy.ok;
+    case IP_TRAINS:    return featTrains && trainsOk;
+    case IP_COUNTDOWN: return featCountdown && countdownDays() >= 0;
+  }
+  return false;
+}
+bool liveBusyScreen() { return infoPage == IP_NEWS || timerOnScreen() || timerAlarmOn(); }
+
+void drawWeather() {
+  canvas.fillScreen(0);
+  infoText("WEATHER", 0, 0, P_ORANGE);
+  infoText(upperAscii(wxPlace, 12), 0, 0, P_DIMRED, 2);
+  String t = String((int)lroundf(wx.temp)) + (char)248 + "C";
+  infoText(t, 0, 9, colUp, 0, 2);
+  String cond = wmoText(wx.code);
+  infoText(cond.length() > 12 ? cond.substring(0, 12) : cond, 54, 9, P_TEXT);
+  infoText("HI " + String((int)lroundf(wx.hi)) + " LO " + String((int)lroundf(wx.lo)), 54, 17, P_ORANGE);
+  infoText("RAIN " + String(wx.rain) + "%  WIND " + String((int)lroundf(wx.wind)) + "MPH", 0, 25, P_ORANGE, 1);
+  present(true, true);
+}
+void drawNews() {
+  canvas.fillScreen(0);
+  if (!headlines.size()) { present(true, true); return; }
+  String& h = headlines[newsIdx % headlines.size()];
+  infoText("NEWS", 0, 0, P_ORANGE);
+  infoText(String(newsIdx % headlines.size() + 1) + "/" + String((int)headlines.size()), 0, 0, P_DIMRED, 2);
+  long px = (long)(millis() - infoStart) * 60 / 1000;           // 60 pixels a second
+  int x = W - (int)px;
+  canvas.setTextSize(2); canvas.setTextColor(colUp); canvas.setCursor(x, 12); canvas.print(h);
+  present(true, true);
+  if (x + (int)h.length() * 12 < 0) {                            // this headline has gone past
+    newsIdx++; newsShown++; infoStart = millis();
+  }
+}
+void drawFootball() {
+  canvas.fillScreen(0);
+  int y = 0;
+  if (footy.last.length()) {
+    infoText("LAST " + footy.lastWhen, 0, y, P_ORANGE); y += 8;
+    infoText(footy.last, 0, y, colUp, 1); y += 8;
+  }
+  if (footy.next.length()) {
+    infoText((footy.nextWhen == "LIVE" ? String("LIVE NOW") : "NEXT " + footy.nextWhen), 0, y, P_ORANGE); y += 8;
+    infoText(footy.next, 0, y, footy.nextWhen == "LIVE" ? P_GREEN : colUp, 1);
+  }
+  present(true, true);
+}
+void drawTrains() {
+  canvas.fillScreen(0);
+  infoText(trainStation.length() ? trainStation : String("TRAINS"), 0, 0, P_ORANGE);
+  if (!trains.size()) infoText("NO TRAINS", 0, 12, P_RED, 1);
+  int y = 8;
+  for (auto& t : trains) {
+    String e = t.etd; e.toUpperCase();
+    String right; uint8_t c = colUp;
+    if (e == "ON TIME") right = t.plat.length() ? "P" + t.plat : String("OK");
+    else if (e == "CANCELLED") { right = "CANC"; c = P_RED; }
+    else if (e == "DELAYED") { right = "LATE"; c = P_RED; }
+    else { right = e.substring(0, 5); c = P_RED; }
+    int room = 21 - 6 - (int)right.length() - 1;
+    infoText(t.std + " " + t.dest.substring(0, max(room, 1)), 0, y, colUp);
+    infoText(right, 0, y, c, 2);
+    y += 8;
+  }
+  present(true, true);
+}
+void drawCountdown() {
+  canvas.fillScreen(0);
+  long d = countdownDays();
+  infoText(upperAscii(cdName, 21), 0, 2, P_ORANGE, 1);
+  String big = d == 0 ? String("TODAY!") : d == 1 ? String("TOMORROW") : String(d) + " DAYS";
+  infoText(big, 0, 14, colUp, 1, big.length() <= 10 ? 2 : 1);
+  present(true, true);
+}
+void drawInfo() {
+  lastInfoDraw = millis();
+  switch (infoPage) {
+    case IP_WEATHER: drawWeather(); break;
+    case IP_NEWS: drawNews(); break;
+    case IP_FOOT: drawFootball(); break;
+    case IP_TRAINS: drawTrains(); break;
+    case IP_COUNTDOWN: drawCountdown(); break;
+  }
+}
+bool startNextInfo() {        // picks the next available page; false if none
+  for (int i = 0; i < IP_N; i++) {
+    int p = (infoNext + i) % IP_N;
+    if (infoAvailable(p)) {
+      infoPage = p; infoNext = (p + 1) % IP_N; infoStart = millis(); newsShown = 0;
+      drawInfo(); return true;
+    }
+  }
+  return false;
+}
+void showInfoNow() {          // web page / Home Assistant: run through every available page once
+  int n = 0; for (int p = 0; p < IP_N; p++) if (infoAvailable(p)) n++;
+  if (!n) return;
+  if (noteMode) exitNote();
+  stopAnimation(); infoQueue = n - 1; infoNext = 0;
+  startNextInfo();
+}
+void endInfo() { infoPage = -1; lastInfoEnd = millis(); infoQueue = 0; }
+// Called from serviceDisplay while the clock would be showing. true = an info page is on screen.
+bool serviceInfo() {
+  if (infoPage >= 0) {
+    if (!infoAvailable(infoPage)) { endInfo(); return false; }
+    bool done = infoPage == IP_NEWS ? (newsShown >= (infoQueue ? 1 : 2) || millis() - infoStart > 60000UL && newsShown > 0)
+                                    : millis() - infoStart >= (unsigned long)infoSecs * 1000UL;
+    if (done) {
+      if (infoQueue > 0) { infoQueue--; if (startNextInfo()) return true; }
+      endInfo(); return false;
+    }
+    if (infoPage == IP_NEWS ? millis() - lastInfoDraw >= 30 : millis() - lastInfoDraw >= 1000) drawInfo();
+    return true;
+  }
+  if (infoEveryMin > 0 && millis() - lastInfoEnd >= (unsigned long)infoEveryMin * 60000UL) {
+    lastInfoEnd = millis();
+    return startNextInfo();
+  }
+  return false;
+}
+
+// ---------------- Home Assistant (MQTT discovery) ----------------
+WiFiClient mqttNet;
+PubSubClient mqtt(mqttNet);
+String devId, mqBase;
+unsigned long mqttRetryAt = 0, mqttStateAt = 0; bool mqttDirty = true;
+void mqttStateChanged() { mqttDirty = true; }
+const char* COLOUR_NAMES[3] = {"One colour", "Fire", "Red to amber to green"};
+const char* FEAT_NAMES[8] = {"weather", "news", "football", "trains", "countdown", "scorekeeper", "timers", "animations"};
+int savedAnimEvery = 5;
+bool* featPtr(int i) {
+  switch (i) { case 0: return &featWeather; case 1: return &featNews; case 2: return &featFootball; case 3: return &featTrains;
+               case 4: return &featCountdown; case 5: return &featScore; case 6: return &featTimer; }
+  return nullptr;
+}
+bool featGet(int i) { bool* p = featPtr(i); return p ? *p : animEveryMin > 0; }
+void featSet(int i, bool on) {
+  bool* p = featPtr(i);
+  if (p) *p = on;
+  else if (on && animEveryMin == 0) animEveryMin = savedAnimEvery;
+  else if (!on && animEveryMin > 0) { savedAnimEvery = animEveryMin; animEveryMin = 0; }
+  if (i <= 3 && on) refetchAllSoon();
+  if (i == 5 && !on) { game.active = false; game.over = false; }
+  if (i == 6 && !on) { timer.running = false; alarmOn = false; }
+  saveFeatures(); saveSettings();
+}
+String showingText();
+String boardText() {   // last message as plain text (for Home Assistant)
+  String s;
+  for (int r = 0; r < ROWS; r++) { String line; for (int c = 0; c < COLS; c++) line += codeToText(board[r][c]); line.trim(); if (line.length()) { if (s.length()) s += " / "; s += line; } }
+  return s;
+}
+String stateJson() {
+  JsonDocument d;
+  d["brightness"] = brightness;
+  d["colour"] = COLOUR_NAMES[constrain(colourMode, 0, 2)];
+  d["display"] = infoPage >= 0 ? "Live info" : noteMode ? "Last message" : "Clock";
+  d["showing"] = showingText();
+  d["timer"] = timer.running ? fmtClock((timerLeftMs() + 999) / 1000) : String("off");
+  d["message"] = boardText();
+  for (int i = 0; i < 8; i++) d[String("f_") + FEAT_NAMES[i]] = featGet(i) ? "ON" : "OFF";
+  String out; serializeJson(d, out); return out;
+}
+void haConfig(const char* comp, const String& obj, const String& extra) {
+  String topic = String("homeassistant/") + comp + "/" + devId + "/" + obj + "/config";
+  String p = "{\"~\":\"" + mqBase + "\",\"uniq_id\":\"" + devId + "_" + obj + "\",\"obj_id\":\"runboard_" + obj + "\","
+             "\"avty_t\":\"~/status\",\"dev\":{\"ids\":[\"" + devId + "\"],\"name\":\"Runboard\",\"mf\":\"Runboard\","
+             "\"mdl\":\"Run-DMD LED board\",\"sw\":\"" FW_VERSION "\",\"cu\":\"http://" + WiFi.localIP().toString() + "/\"}," + extra + "}";
+  mqtt.publish(topic.c_str(), p.c_str(), true);
+}
+void mqttDiscovery() {
+  haConfig("text", "message", "\"name\":\"Message\",\"cmd_t\":\"~/message/set\",\"max\":200,\"icon\":\"mdi:message-text\"");
+  haConfig("text", "timer", "\"name\":\"Start timer (minutes or m:ss)\",\"cmd_t\":\"~/timer/set\",\"icon\":\"mdi:timer-outline\"");
+  haConfig("button", "timer_stop", "\"name\":\"Stop timer\",\"cmd_t\":\"~/timer/set\",\"pl_prs\":\"stop\",\"icon\":\"mdi:timer-off\"");
+  haConfig("number", "brightness", "\"name\":\"Brightness\",\"cmd_t\":\"~/brightness/set\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.brightness }}\",\"min\":0,\"max\":255,\"icon\":\"mdi:brightness-6\"");
+  haConfig("select", "colour", "\"name\":\"Colour\",\"cmd_t\":\"~/colour/set\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.colour }}\",\"ops\":[\"One colour\",\"Fire\",\"Red to amber to green\"],\"icon\":\"mdi:palette\"");
+  haConfig("select", "display", "\"name\":\"Display\",\"cmd_t\":\"~/display/set\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.display }}\",\"ops\":[\"Clock\",\"Last message\",\"Live info\"],\"icon\":\"mdi:television\"");
+  haConfig("button", "random_anim", "\"name\":\"Random animation\",\"cmd_t\":\"~/animation/set\",\"pl_prs\":\"random\",\"icon\":\"mdi:pinball\"");
+  haConfig("text", "animation", "\"name\":\"Play animation\",\"cmd_t\":\"~/animation/set\",\"icon\":\"mdi:movie-play\"");
+  haConfig("sensor", "showing", "\"name\":\"Showing\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.showing }}\",\"icon\":\"mdi:eye\"");
+  haConfig("sensor", "timer_left", "\"name\":\"Timer\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.timer }}\",\"icon\":\"mdi:timer\"");
+  haConfig("sensor", "last_message", "\"name\":\"Last message\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.message }}\",\"icon\":\"mdi:message\"");
+  for (int i = 0; i < 8; i++) {
+    String f = FEAT_NAMES[i]; String nice = f; nice.setCharAt(0, toupper(nice[0]));
+    haConfig("switch", "f_" + f, "\"name\":\"" + nice + "\",\"cmd_t\":\"~/feature/" + f + "/set\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.f_" + f + " }}\",\"ent_cat\":\"config\"");
+  }
+}
+void handleCommand(const String& what, const String& value);
+void mqttCallback(char* topic, byte* payload, unsigned int len) {
+  String t = topic, v; for (unsigned i = 0; i < len; i++) v += (char)payload[i];
+  if (!t.startsWith(mqBase + "/")) return;
+  t = t.substring(mqBase.length() + 1);
+  if (!t.endsWith("/set")) return;
+  handleCommand(t.substring(0, t.length() - 4), v);
+}
+void serviceMqtt() {
+  if (!featMqtt || !wifiUp() || !mqHost.length()) { if (mqtt.connected()) mqtt.disconnect(); return; }
+  if (!mqtt.connected()) {
+    if ((long)(millis() - mqttRetryAt) < 0) return;
+    mqttRetryAt = millis() + 15000;
+    mqtt.setServer(mqHost.c_str(), mqPort);
+    mqtt.setBufferSize(1024);
+    mqtt.setSocketTimeout(2);
+    mqtt.setCallback(mqttCallback);
+    String will = mqBase + "/status";
+    bool ok = mqUser.length() ? mqtt.connect(devId.c_str(), mqUser.c_str(), mqPass.c_str(), will.c_str(), 0, true, "offline")
+                              : mqtt.connect(devId.c_str(), will.c_str(), 0, true, "offline");
+    if (!ok) return;
+    mqtt.subscribe((mqBase + "/+/set").c_str());
+    mqtt.subscribe((mqBase + "/feature/+/set").c_str());
+    mqttDiscovery();
+    mqtt.publish(will.c_str(), "online", true);
+    mqttDirty = true;
+  }
+  mqtt.loop();
+  unsigned long every = timer.running ? 5000 : 60000;
+  if (mqttDirty || millis() - mqttStateAt >= every) {
+    mqttDirty = false; mqttStateAt = millis();
+    mqtt.publish((mqBase + "/state").c_str(), stateJson().c_str(), true);
+  }
+}
+String mqttStatus() {
+  if (!featMqtt) return "off";
+  if (mqtt.connected()) return "connected to " + mqHost;
+  return "not connected (state " + String(mqtt.state()) + ")";
+}
+
+// ---------------- Wi-Fi setup hotspot + Improv (browser installer) ----------------
+DNSServer dns;
+bool apMode = false;
+unsigned long staLostAt = 0, apConnectedSince = 0, bootHeldSince = 0;
+const char* AP_NAME = "Runboard-Setup";
+void showSetupScreen() {
+  canvas.fillScreen(0);
+  infoText("WIFI SETUP", 0, 0, P_ORANGE, 1);
+  infoText("JOIN WIFI NETWORK", 0, 9, P_TEXT, 1);
+  infoText("RUNBOARD-SETUP", 0, 17, colUp, 1);
+  infoText("THEN OPEN 192.168.4.1", 0, 25, P_TEXT, 1);
+  present(true, true);
+}
+void startSetupAP() {
+  if (apMode) return;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_NAME);
+  dns.start(53, "*", WiFi.softAPIP());
+  apMode = true; apConnectedSince = 0;
+  Serial.println("Setup hotspot Runboard-Setup started, http://192.168.4.1");
+  showSetupScreen();
+  testActive = true; testUntil = millis() + 600000UL;   // keep the instructions up (10 min or until connected)
+}
+void stopSetupAP() {
+  if (!apMode) return;
+  dns.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_STA); apMode = false;
+  testActive = false; showCurrent();
+}
+void connectSaved() {
+  if (wifiSsid.length()) WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  else if (strlen(WIFI_SSID)) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  else WiFi.begin();            // whatever this ESP32 remembered from older firmware
+}
+void forgetWifi() {
+  wifiSsid = ""; wifiPass = ""; saveCredentials();
+  WiFi.disconnect(true, true);  // also wipe what the Wi-Fi chip remembers
+}
+void serviceWifi() {
+  if (apMode) {
+    dns.processNextRequest();
+    if (wifiUp()) {                                   // home Wi-Fi back: close the hotspot after a minute
+      if (!apConnectedSince) apConnectedSince = millis();
+      if (millis() - apConnectedSince > 60000UL && WiFi.softAPgetStationNum() == 0) stopSetupAP();
+    } else apConnectedSince = 0;
+  } else if (!wifiUp()) {
+    if (!staLostAt) staLostAt = millis();
+    if (millis() - staLostAt > 180000UL) startSetupAP();     // 3 min without Wi-Fi: open the hotspot too
+  } else staLostAt = 0;
+  // BOOT button held for 5 s: forget Wi-Fi and restart into the setup hotspot
+  if (digitalRead(0) == LOW) {
+    if (!bootHeldSince) bootHeldSince = millis();
+    if (millis() - bootHeldSince > 5000UL) {
+      canvas.fillScreen(0); infoText("WIFI RESET", 0, 12, P_RED, 1); present(true, true);
+      forgetWifi(); delay(500); ESP.restart();
+    }
+  } else bootHeldSince = 0;
+}
+
+// Improv Wi-Fi over serial (https://www.improv-wifi.com/serial/): lets the browser installer set Wi-Fi.
+uint8_t impBuf[160]; size_t impLen = 0;
+void improvSend(uint8_t type, const uint8_t* data, uint8_t len) {
+  uint8_t pkt[200]; size_t n = 0;
+  memcpy(pkt, "IMPROV", 6); n = 6; pkt[n++] = 1; pkt[n++] = type; pkt[n++] = len;
+  memcpy(pkt + n, data, len); n += len;
+  uint8_t sum = 0; for (size_t i = 0; i < n; i++) sum += pkt[i];
+  pkt[n++] = sum; pkt[n++] = '\n';
+  Serial.write(pkt, n);
+}
+void improvState(uint8_t s) { improvSend(0x01, &s, 1); }
+void improvError(uint8_t e) { improvSend(0x02, &e, 1); }
+void improvResult(uint8_t cmd, const std::vector<String>& strs) {
+  uint8_t d[180]; size_t n = 2;
+  for (auto& s : strs) { size_t l = min((size_t)s.length(), (size_t)60); if (n + 1 + l > sizeof(d)) break; d[n++] = l; memcpy(d + n, s.c_str(), l); n += l; }
+  d[0] = cmd; d[1] = n - 2;
+  improvSend(0x04, d, n);
+}
+String myUrl() { return "http://" + WiFi.localIP().toString() + "/"; }
+void improvHandle(const uint8_t* p, uint8_t len) {
+  if (len < 2) { improvError(0x01); return; }
+  uint8_t cmd = p[0];
+  if (cmd == 0x01) {                                  // Wi-Fi settings
+    uint8_t sl = p[2]; String ssid, pass;
+    for (int i = 0; i < sl; i++) ssid += (char)p[3 + i];
+    uint8_t pl = p[3 + sl]; for (int i = 0; i < pl; i++) pass += (char)p[4 + sl + i];
+    improvState(0x03);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    unsigned long t0 = millis();
+    while (!wifiUp() && millis() - t0 < 15000) delay(100);
+    if (!wifiUp()) { improvError(0x03); improvState(0x02); connectSaved(); return; }
+    wifiSsid = ssid; wifiPass = pass; saveCredentials();
+    improvState(0x04);
+    improvResult(0x01, {myUrl()});
+    if (apMode) stopSetupAP();
+  } else if (cmd == 0x02) {                           // current state
+    improvState(wifiUp() ? 0x04 : 0x02);
+    if (wifiUp()) improvResult(0x02, {myUrl()});
+  } else if (cmd == 0x03) {                           // device info
+    improvResult(0x03, {"Runboard", FW_VERSION, "ESP32", "Runboard"});
+  } else if (cmd == 0x04) {                           // scan
+    int n = WiFi.scanNetworks();
+    for (int i = 0; i < n && i < 20; i++) improvResult(0x04, {WiFi.SSID(i), String(WiFi.RSSI(i)), WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "NO" : "YES"});
+    improvResult(0x04, {});
+  } else improvError(0x02);
+}
+void serviceImprov() {
+  while (Serial.available()) {
+    uint8_t c = Serial.read();
+    if (impLen < 6) { if (c == (uint8_t)"IMPROV"[impLen]) impBuf[impLen++] = c; else impLen = (c == 'I') ? (impBuf[0] = c, 1) : 0; continue; }
+    impBuf[impLen++] = c;
+    if (impLen >= 9) {
+      uint8_t len = impBuf[8];
+      if (impLen == (size_t)9 + len + 1) {
+        uint8_t sum = 0; for (size_t i = 0; i < impLen - 1; i++) sum += impBuf[i];
+        if (sum == impBuf[impLen - 1] && impBuf[7] == 0x03) improvHandle(impBuf + 9, len);
+        impLen = 0;
+      }
+    }
+    if (impLen >= sizeof(impBuf)) impLen = 0;
+  }
+}
+
+// ---------------- updates from the web ----------------
+String updLatest, updNotes, updBin, updMd5, updErr, updDate, updAutoAfter; bool updAvail = false;
+bool autoUpdate = true;   // install a release by itself once the date in "auto_install_after" has passed
+struct OldRelease { String version, bin, md5; };
+std::vector<OldRelease> previousReleases;   // from the manifest's "previous" list (newest first)
+String skipVer;           // a version the user rolled back from: never auto-installed again
+String fwPrev;            // the version that ran before this one (the other OTA slot, if still there)
+bool otaPending = false;  // this version was just installed over the air and isn't confirmed yet
+unsigned long nextUpdCheck = 30000;
+int cmpVersion(const String& a, const String& b) {      // dotted numbers: 1.10 > 1.9
+  int i = 0, j = 0;
+  while (i < (int)a.length() || j < (int)b.length()) {
+    long x = 0, y = 0;
+    while (i < (int)a.length() && a[i] != '.') { if (isDigit(a[i])) x = x * 10 + (a[i] - '0'); i++; }
+    while (j < (int)b.length() && b[j] != '.') { if (isDigit(b[j])) y = y * 10 + (b[j] - '0'); j++; }
+    if (x != y) return x < y ? -1 : 1;
+    i++; j++;
+  }
+  return 0;
+}
+bool parseManifest(JsonDocument& d) {
+  if (!d["version"].is<const char*>() || !d["bin"].is<const char*>()) return false;
+  updLatest = d["version"].as<const char*>(); updBin = d["bin"].as<const char*>();
+  updNotes = d["notes"] | ""; updMd5 = d["md5"] | ""; updDate = d["date"] | "";
+  updAutoAfter = d["auto_install_after"] | "";   // missing or null = never install by itself (release on hold)
+  previousReleases.clear();
+  for (JsonVariant p : d["previous"].as<JsonArray>()) {
+    OldRelease r; r.version = p["version"] | ""; r.bin = p["bin"] | ""; r.md5 = p["md5"] | "";
+    if (r.version.length() && r.bin.length() && r.version != FW_VERSION) previousReleases.push_back(r);
+  }
+  updAvail = cmpVersion(updLatest, FW_VERSION) > 0;
+  return true;
+}
+bool checkForUpdate() {
+  updErr = "";
+  if (!updateUrl.length()) { updErr = "no update address set"; return false; }
+  if (!wifiUp()) { updErr = "no Wi-Fi"; return false; }
+  bool parsed = false;
+  int code = httpGet(updateUrl, [&](HTTPClient& h) { JsonDocument d; if (!deserializeJson(d, h.getStream())) parsed = parseManifest(d); }, nullptr, "", updateVerify);
+  if (code != 200) updErr = "could not read " + updateUrl + ": " + httpErr(code);
+  else if (!parsed) updErr = "the update file is not in the expected format";
+  return code == 200 && parsed;
+}
+void drawProgress(int pct, const char* msg) {
+  canvas.fillScreen(0);
+  infoText(msg, 0, 4, P_ORANGE, 1);
+  canvas.drawRect(4, 18, W - 8, 8, P_TEXT);
+  canvas.fillRect(6, 20, (W - 12) * constrain(pct, 0, 100) / 100, 4, P_GREEN);
+  present(true, true);
+}
+bool installPending = false; unsigned long installAt = 0;
+bool installFrom(const String& bin, const String& md5);
+bool installUpdate() { return installFrom(updBin, updMd5); }
+bool installFrom(const String& bin, const String& md5) {
+  updErr = "";
+  if (!bin.length()) { updErr = "check for updates first"; return false; }
+  stopAnimation(); testActive = true; testUntil = millis() + 600000UL;
+  drawProgress(0, "UPDATING...");
+  bool done = false;
+  int code = httpGet(bin, [&](HTTPClient& h) {
+    int size = h.getSize();
+    if (!Update.begin(size > 0 ? size : UPDATE_SIZE_UNKNOWN)) { updErr = String("not enough room: ") + Update.errorString(); return; }
+    if (md5.length() == 32) Update.setMD5(md5.c_str());
+    Update.onProgress([](size_t got, size_t total) { if (total) drawProgress(got * 100 / total, "UPDATING..."); });
+    Update.writeStream(h.getStream());
+    if (!Update.end(true)) { updErr = String("update failed: ") + Update.errorString(); return; }
+    done = true;
+  }, nullptr, "", updateVerify);
+  if (code != 200 && !updErr.length()) updErr = "download failed: " + httpErr(code);
+  if (!done) { testActive = false; showCurrent(); return false; }
+  drawProgress(100, "RESTARTING");
+  return true;
+}
+// Days until the manifest's "auto_install_after" date (0 or less = due), 9999 if none (on hold)
+long autoInstallInDays() {
+  if (updAutoAfter.length() < 10 || !timeValid()) return 9999;
+  int y = updAutoAfter.substring(0, 4).toInt(), m = updAutoAfter.substring(5, 7).toInt(), d = updAutoAfter.substring(8, 10).toInt();
+  if (y < 2020 || m < 1 || m > 12 || d < 1 || d > 31) return 9999;
+  time_t n = time(nullptr); struct tm t; gmtime_r(&n, &t);
+  return daysFromCivil(y, m, d) - daysFromCivil(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+}
+// true when a waiting update should install by itself now
+bool autoUpdateDue() {
+  if (!autoUpdate || !updAvail || !updBin.length()) return false;
+  if (autoInstallInDays() > 0 || updLatest == skipVer) return false;
+  if (noteMode && holdArmed) return false;                                // not while a message is being held
+  time_t n = time(nullptr); struct tm t; localtime_r(&n, &t);
+  if (t.tm_hour < 3 || t.tm_hour >= 5) return false;                     // only between 3 and 5 am
+  return !game.active && !timer.running && !player.active && !testActive && !installPending;
+}
+void serviceUpdateCheck() {   // every 6 hours: note a waiting update, install it automatically once it is old enough
+  if (!updateUrl.length() || !wifiUp() || liveBusyScreen()) return;
+  if ((long)(millis() - nextUpdCheck) >= 0) { nextUpdCheck = millis() + 6UL * 3600UL * 1000UL; checkForUpdate(); }
+  static unsigned long lastTry = 0;
+  if (autoUpdateDue() && (lastTry == 0 || millis() - lastTry > 3600000UL)) {
+    lastTry = millis();
+    Serial.printf("Auto-update to %s (released %s)\n", updLatest.c_str(), updDate.c_str());
+    if (installUpdate()) { delay(500); ESP.restart(); }
+  }
+}
+
+// ---------------- rollback ----------------
+// The ESP32 keeps the previous version in its other app slot. A version installed over the air
+// starts "on trial": if it crashes or restarts before it is confirmed, the ESP32 goes back by itself.
+extern "C" bool verifyRollbackLater() { return true; }   // tells the core we confirm new versions ourselves
+void setSkipVer(const String& v) { skipVer = v; prefs.begin("runboard", false); prefs.putString("skipVer", v); prefs.end(); }
+void checkOtaState() {
+  const esp_partition_t* run = esp_ota_get_running_partition();
+  esp_ota_img_states_t st;
+  otaPending = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+  prefs.begin("runboard", false);
+  String cur = prefs.getString("fwCur", "");
+  fwPrev = prefs.getString("fwPrev", "");
+  skipVer = prefs.getString("skipVer", "");
+  if (cur != FW_VERSION) { fwPrev = cur; prefs.putString("fwPrev", fwPrev); prefs.putString("fwCur", FW_VERSION); }
+  prefs.end();
+  if (otaPending) Serial.println("New version on trial: confirmed once it has run for a minute with Wi-Fi");
+}
+void serviceOtaConfirm() {
+  if (!otaPending) return;
+  if (millis() > 60000UL && wifiUp()) { esp_ota_mark_app_valid_cancel_rollback(); otaPending = false; Serial.println("New version confirmed"); }
+  else if (millis() > 300000UL && !wifiUp()) {      // no Wi-Fi for 5 minutes on a brand new version: go back
+    Serial.println("New version can't get on Wi-Fi: going back to the previous one");
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+bool canSwitchBack() { return !otaPending && Update.canRollBack(); }
+bool switchBack() {                                // boot the other installed version
+  if (!Update.rollBack()) { updErr = "the previous version is no longer on the board"; return false; }
+  setSkipVer(FW_VERSION);                          // don't let auto-update bring this one straight back
+  return true;
+}
+
+// ---------------- commands shared by Home Assistant and the web pages ----------------
+String showingText() {
+  if (apMode && !wifiUp()) return "Wi-Fi setup";
+  if (timerAlarmOn()) return "timer alarm";
+  if (testActive) return "test pattern";
+  if (player.active) return "animation " + player.name;
+  if (popupActive()) return "message";
+  if (scoreOnScreen()) return game.over ? "final scores" : "scoreboard";
+  if (timerOnScreen()) return "timer";
+  if (noteMode) return "message";
+  if (infoPage >= 0) return IP_NAMES[infoPage];
+  return "clock";
+}
+void handleCommand(const String& what, const String& value) {
+  String v = value; v.trim();
+  if (what == "message") {
+    uint8_t msg[ROWS][COLS]; textToBoard(v, msg); showMessage(msg, "", 0, 1);
+  } else if (what == "timer") {
+    if (!featTimer) return;
+    String l = v; l.toLowerCase();
+    if (l == "stop" || l == "0" || l == "") stopTimer();
+    else if (l == "pause") pauseTimer();
+    else startTimer(parseDuration(v), "");
+  } else if (what == "brightness") {
+    brightness = constrain((int)v.toInt(), 0, 255); dma->setBrightness8(brightness); saveSettings();
+  } else if (what == "colour") {
+    for (int i = 0; i < 3; i++) if (v == COLOUR_NAMES[i]) colourMode = i;
+    saveSettings(); if (!player.active && !testActive) showCurrent();
+  } else if (what == "display") {
+    if (v == "Clock") { exitNote(); endInfo(); showCurrent(); }
+    else if (v == "Last message") { enterNote(); armHold(); }
+    else if (v == "Live info") showInfoNow();
+  } else if (what == "animation") {
+    int idx = -1;
+    if (v == "random" && enabledAnims.size()) idx = enabledAnims[esp_random() % enabledAnims.size()];
+    else if (v.length() && isDigit(v[0])) idx = v.toInt();
+    else if (v.length()) idx = findAnimByName(v);
+    if (idx > 0) startAnimation(idx);
+  } else if (what.startsWith("feature/")) {
+    String f = what.substring(8);
+    for (int i = 0; i < 8; i++) if (f == FEAT_NAMES[i]) featSet(i, v == "ON" || v == "on" || v == "1");
+  }
+  mqttStateChanged();
+}
+
+// ---------------- web pages ----------------
+bool pageOk(bool guestAllowed) {
+  if (guestAllowed && guestPages) return true;
+  return adminOk();
+}
+const char PAGE_HEAD[] = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><meta charset=utf-8>"
+  "<style>body{font-family:sans-serif;max-width:680px;margin:0 auto;padding:0 .8em 2em;background:#111;color:#eee}"
+  "a{color:#fb0}h2{color:#fb0;margin:.6em 0}fieldset{margin:1em 0;border:1px solid #444;border-radius:8px}legend{color:#fb0}"
+  "input,select,textarea,button{font-size:1em;margin:.15em 0;background:#222;color:#eee;border:1px solid #555;border-radius:6px;padding:.35em}"
+  "button{background:#fb0;color:#000;border:0;padding:.5em .9em;font-weight:bold}button.alt{background:#444;color:#eee}"
+  "input[type=number]{width:5.5em}pre{background:#000;color:#fb0;padding:.6em;font-size:1.2em;overflow:auto}small{color:#aaa}"
+  ".nav a{margin-right:.8em}.ok{color:#6d6}.bad{color:#f66}</style>";
+String nav() {
+  return "<p class=nav><a href=/>Home</a><a href=/score>Scoreboard</a><a href=/settings>Display</a><a href=/features>Features</a>"
+         "<a href=/wifi>Wi-Fi</a><a href=/updates>Updates</a></p>";
+}
+String chk(const char* name, bool on, const char* label) {
+  return String("<label><input type=checkbox name=") + name + " value=1" + (on ? " checked" : "") + "> " + label + "</label><br>";
+}
+String txt(const char* name, const String& value, int size, const char* label) {
+  return String(label) + " <input name=" + name + " size=" + size + " value=\"" + esc(value) + "\"><br>";
+}
+
+void handleHome() {
+  if (!adminOk()) return;
+  String h = PAGE_HEAD;
+  h += "<title>Runboard</title><h2>Runboard <small>v" FW_VERSION "</small></h2>" + nav();
+  time_t now = time(nullptr); char ts[32]; struct tm t; localtime_r(&now, &t); strftime(ts, sizeof(ts), "%a %d %b %H:%M", &t);
+  h += "<p>Time: " + String(timeValid() ? ts : "not set yet") + " &middot; IP " + WiFi.localIP().toString() +
+       " &middot; SD: " + (sdOk ? String(animTotal) + " animations" : String("not found")) + "<br>Showing: <b>" + esc(showingText()) + "</b></p>";
+  if (updAvail) h += "<p class=ok>Version " + esc(updLatest) + " is available. <a href=/updates>Update now</a></p>";
+  h += "<p>Last message:</p><pre>";
+  for (int r = 0; r < ROWS; r++) { String line; for (int c = 0; c < COLS; c++) line += codeToText(board[r][c]); h += esc(line) + "\n"; }
+  h += "</pre>";
+  h += F("<fieldset><legend>Send a message</legend><form method=post action=/text><textarea name=t rows=3 cols=17 placeholder='Use | for a new line'></textarea><br>"
+         "<button>Show</button></form>"
+         "<form method=post action=/mode><button class=alt name=m value=note>Show the last message</button> <button class=alt name=m value=dmd>Back to the clock</button></form></fieldset>");
+  if (featTimer) {
+    h += "<fieldset><legend>Timer</legend><form method=post action=/timer>Minutes <input name=d size=6 placeholder='5 or 4:30'> Label <input name=l size=10 placeholder='PIZZA'> <button name=a value=start>Start</button> "
+         "<button class=alt name=a value=pause>Pause/resume</button> <button class=alt name=a value=stop>Stop</button></form>";
+    if (timer.running) h += "<p>Running: " + fmtClock((timerLeftMs() + 999) / 1000) + " left" + (timer.paused ? " (paused)" : "") + "</p>";
+    h += "</fieldset>";
+  }
+  bool anyInfo = featWeather || featNews || featFootball || featTrains || featCountdown;
+  if (anyInfo) h += F("<fieldset><legend>Live info</legend><form method=post action=/infonow><button>Show live info now</button></form></fieldset>");
+  h += F("<fieldset><legend>Play animation</legend><form method=post action=/play>Name or number <input name=a placeholder='MEDIEVAL_MADNESS_012'> <button>Play</button></form>"
+         "<form method=post action=/play><input type=hidden name=a value=random><button class=alt>Random</button></form></fieldset>"
+         "<fieldset><legend>Tests</legend><form method=post action=/test><button class=alt>Test pattern</button></form>"
+         "<form method=post action=/colourtest><button class=alt>Colour test</button> <small>red, green, amber and mixes for 30 s</small></form></fieldset>");
+  server.send(200, "text/html", h);
+}
+
+void handleSettingsPage() {
+  if (!adminOk()) return;
+  String h = PAGE_HEAD;
+  h += "<title>Runboard display</title><h2>Display settings</h2>" + nav();
+  h += "<fieldset><legend>Display</legend><form method=post action=/settings>"
+       "API key <input name=key size=30 value=\"" + esc(apiKey) + "\"> <small>(for Mintyserver; empty = accept any key, testing only)</small><br>"
+       "Hold the Note for <input type=number name=holdmin value=" + String(holdMin) + "> min after a message (0 = always show the Note)<br>"
+       "Brightness (0-255) <input type=number name=bright value=" + String(brightness) + "><br>"
+       "<p><b>Clock and animation colour</b><br>"
+       "<select name=cmode>" + cmodeOpt(0, "One colour (set below)") + cmodeOpt(1, "Fire: red to orange to yellow") + cmodeOpt(2, "Red to amber to green") + "</select><br>"
+       "One colour: red % <input type=number name=rgain id=rg value=" + String(redGain) + "> green % <input type=number name=ggain id=gg value=" + String(greenGain) + "> "
+       "<select onchange=\"if(this.value){var v=this.value.split(',');rg.value=v[0];gg.value=v[1]}\"><option value=''>Quick pick...</option>"
+       "<option value='100,0'>Red</option><option value='100,25'>Red-orange</option><option value='100,50'>Orange</option>"
+       "<option value='100,100'>Amber</option><option value='60,100'>Yellow-green</option><option value='0,100'>Green</option></select><br>"
+       "<small>Note messages keep the spec colours (amber letters, coloured tiles).</small></p>"
+       "Random animation every <input type=number name=animevery value=" + String(animEveryMin) + "> min (0 = off)<br>"
+       "Animation speed <input type=number name=animspeed value=" + String(animSpeedPct) + "> %<br>"
+       "<label><input type=checkbox name=flip value=1" + String(flipEffect ? " checked" : "") + "> Flap flips for messages sent without a transition</label>, "
+       "<input type=number name=flipms value=" + String(flipMs) + "> ms per flap, up to <input type=number name=flipsteps value=" + String(flipSteps) + "> flaps<br>"
+       "<label><input type=checkbox name=clock24 value=1" + String(clock24 ? " checked" : "") + "> 24-hour clock</label><br>"
+       "<label><input type=checkbox name=invert value=1" + String(invertData ? " checked" : "") + "> Invert data (tick if the background lights up)</label><br>"
+       "<label><input type=checkbox name=swap value=1" + String(swapPanels ? " checked" : "") + "> Swap left/right panels</label><br>"
+       "<p><b>Panel timing</b> (if the picture has stray dots or looks fuzzy). Changing these restarts the Runboard.<br>"
+       "Clock speed <select name=clkmhz>" + mhzOpt(8) + mhzOpt(10) + mhzOpt(16) + mhzOpt(20) + "</select> (lower is steadier)<br>"
+       "<label><input type=checkbox name=clkphase value=1" + String(clkPhase ? " checked" : "") + "> Clock phase: data on the falling edge (normal)</label><br>"
+       "Latch blanking <select name=latblank>" + blankOpts() + "</select> (higher = fewer stray dots, slightly dimmer)</p>"
+       "<button>Save</button></form></fieldset>";
+  server.send(200, "text/html", h);
+}
+
+String colOpt(const char* name, uint8_t cur) {
+  struct { uint8_t v; const char* n; } o[] = {{P_RED, "Red"}, {P_ORANGE, "Orange"}, {P_TEXT, "Amber"}, {P_GREEN, "Green"}, {P_DIMRED, "Dim red"}, {P_DIMGREEN, "Dim green"}};
+  String s = String("<select name=") + name + ">";
+  for (auto& x : o) s += "<option value=" + String(x.v) + (cur == x.v ? " selected" : "") + ">" + x.n + "</option>";
+  return s + "</select>";
+}
+String status(const String& e) { if (!e.length()) return ""; return " <small class=" + String(e.startsWith("ok") ? "ok" : "bad") + ">" + esc(e) + "</small>"; }
+void handleFeaturesPage() {
+  if (!adminOk()) return;
+  String h = PAGE_HEAD;
+  h += "<title>Runboard features</title><h2>Features</h2>" + nav() + "<form method=post action=/features>";
+  h += "<fieldset><legend>Scoreboard and timer</legend>" + chk("fScore", featScore, "Pinball scorekeeper") + chk("fTimer", featTimer, "Timers") +
+       chk("guest", guestPages, "Scoreboard page works without the password (for guests on your Wi-Fi)") +
+       "Colour of the player who is up " + colOpt("colUp", colUp) + " other players " + colOpt("colOther", colOther) + "</fieldset>";
+  h += "<fieldset><legend>Live info</legend>"
+       "Show the next live screen every <input type=number name=ievery value=" + String(infoEveryMin) + "> min on the clock (0 = only when asked), "
+       "for <input type=number name=isecs value=" + String(infoSecs) + "> s<br>" + chk("imono", infoMono, "Live info, scoreboard and timer in red only") +
+       "<p>" + chk("fWx", featWeather, "<b>Weather</b> (Open-Meteo, no key needed)") + status(featWeather ? errWx : "") +
+       "Latitude <input name=wxLat size=7 value=\"" + esc(wxLat) + "\"> Longitude <input name=wxLon size=7 value=\"" + esc(wxLon) + "\"> Place name <input name=wxPlace size=10 value=\"" + esc(wxPlace) + "\"><br>"
+       "<small>Find your latitude and longitude by right-clicking your town in Google Maps.</small></p>"
+       "<p>" + chk("fNews", featNews, "<b>News headlines</b> (any RSS feed)") + status(featNews ? errNews : "") + txt("newsUrl", newsUrl, 40, "Feed address") + "</p>"
+       "<p>" + chk("fFoot", featFootball, "<b>Football</b>: last result and next match (football-data.org, free key)") + status(featFootball ? errFoot : "") +
+       txt("fbKey", fbKey, 34, "API key") + txt("fbTeam", fbTeam, 6, "Team number") +
+       "<small>Get a free key at football-data.org/client/register. Team numbers: Arsenal 57, Aston Villa 58, Chelsea 61, Everton 62, Liverpool 64, Man City 65, Man United 66, Newcastle 67, Spurs 73, West Ham 563. The free plan covers the Premier League, Championship and the big European leagues.</small></p>"
+       "<p>" + chk("fTrain", featTrains, "<b>Train departures</b> (National Rail via Rail Data Marketplace, free key)") + status(featTrains ? errTrain : "") +
+       txt("trKey", trKey, 34, "Consumer key") + "From station code <input name=trFrom size=4 value=\"" + esc(trFrom) + "\"> to (optional) <input name=trTo size=4 value=\"" + esc(trTo) + "\"> <small>e.g. KGX, MAN</small><br>" +
+       txt("trBase", trBase, 50, "API address") + "<small>Register free at raildata.org.uk, subscribe to <i>Live Departure Board</i>, and copy the Consumer key and the API address from its Specification page.</small></p>"
+       "<p>" + chk("fCount", featCountdown, "<b>Countdown</b> to a date") + txt("cdName", cdName, 16, "Name") + "Date <input type=date name=cdDate value=\"" + esc(cdDate) + "\"></p></fieldset>";
+  h += "<fieldset><legend>Home Assistant</legend>" + chk("fMqtt", featMqtt, "Connect to Home Assistant (MQTT)") + status(featMqtt ? (mqtt.connected() ? "ok, " + mqttStatus() : mqttStatus()) : "") +
+       txt("mqHost", mqHost, 24, "MQTT broker") + "Port <input type=number name=mqPort value=" + String(mqPort) + "><br>" +
+       txt("mqUser", mqUser, 16, "Username") + "Password <input type=password name=mqPass size=16 value=\"" + esc(mqPass) + "\"><br>"
+       "<small>In Home Assistant install the Mosquitto broker add-on and the MQTT integration, and make a Home Assistant user for the Runboard. It then appears under Settings &gt; Devices as <b>Runboard</b>.</small></fieldset>";
+  h += "<button>Save</button></form>";
+  server.send(200, "text/html", h);
+}
+void handleFeaturesSave() {
+  if (!adminOk()) return;
+  featScore = server.hasArg("fScore"); featTimer = server.hasArg("fTimer"); guestPages = server.hasArg("guest");
+  featWeather = server.hasArg("fWx"); featNews = server.hasArg("fNews"); featFootball = server.hasArg("fFoot");
+  featTrains = server.hasArg("fTrain"); featCountdown = server.hasArg("fCount"); featMqtt = server.hasArg("fMqtt");
+  infoMono = server.hasArg("imono");
+  infoEveryMin = constrain((int)server.arg("ievery").toInt(), 0, 1440);
+  infoSecs = constrain((int)server.arg("isecs").toInt(), 3, 600);
+  int cu = server.arg("colUp").toInt(), co = server.arg("colOther").toInt();
+  if (cu > 0 && cu < P_COUNT) colUp = cu;
+  if (co > 0 && co < P_COUNT) colOther = co;
+  auto s = [&](const char* n, String& dst) { if (server.hasArg(n)) { dst = server.arg(n); dst.trim(); } };
+  s("wxLat", wxLat); s("wxLon", wxLon); s("wxPlace", wxPlace); s("newsUrl", newsUrl);
+  s("fbKey", fbKey); s("fbTeam", fbTeam); s("trKey", trKey); s("trFrom", trFrom); s("trTo", trTo); s("trBase", trBase);
+  s("cdName", cdName); s("cdDate", cdDate);
+  String oldHost = mqHost, oldUser = mqUser, oldPass = mqPass; int oldPort = mqPort;
+  s("mqHost", mqHost); s("mqUser", mqUser); s("mqPass", mqPass);
+  if (server.hasArg("mqPort")) mqPort = constrain((int)server.arg("mqPort").toInt(), 1, 65535);
+  if (mqtt.connected() && (oldHost != mqHost || oldUser != mqUser || oldPass != mqPass || oldPort != mqPort)) mqtt.disconnect();
+  mqttRetryAt = millis();
+  if (!featScore) { game.active = false; game.over = false; }
+  if (!featTimer) { timer.running = false; alarmOn = false; }
+  saveFeatures(); refetchAllSoon(); mqttStateChanged();
+  if (infoPage >= 0 && !infoAvailable(infoPage)) endInfo();
+  if (!player.active && !testActive) showCurrent();
+  server.sendHeader("Location", "/features"); server.send(303);
+}
+
+// Scoreboard page (phone friendly). The page talks to /score/state and /score/do.
+const char SCORE_PAGE[] = R"HTML(<title>Runboard scoreboard</title>
+<style>.pl{border:1px solid #444;border-radius:10px;padding:.5em;margin:.5em 0}.pl.up{border-color:#fb0;box-shadow:0 0 8px #fb0}
+.sc{font-size:1.8em;font-weight:bold;color:#fb0}.row{display:flex;gap:.4em;flex-wrap:wrap;align-items:center}.big{font-size:1.2em;padding:.7em 1.1em}
+input.s{width:9em;font-size:1.3em}table{border-collapse:collapse}td{padding:.15em .6em}</style>
+<h2>Scoreboard</h2><div id=nav></div>
+<div id=game></div>
+<fieldset id=newg><legend>New game</legend>
+Machine <input id=mach list=machs size=16 placeholder='e.g. Medieval Madness'><datalist id=machs></datalist><br>
+Players <select id=np><option>1<option selected>2<option>3<option>4</select> Balls <select id=nb><option>3<option>5</select><br>
+Initials <input id=i0 size=3 maxlength=3 placeholder=P1> <input id=i1 size=3 maxlength=3 placeholder=P2> <input id=i2 size=3 maxlength=3 placeholder=P3> <input id=i3 size=3 maxlength=3 placeholder=P4><br>
+<button class=big onclick="go({a:'new',players:np.value,balls:nb.value,machine:mach.value,i0:i0.value,i1:i1.value,i2:i2.value,i3:i3.value})">Start game</button></fieldset>
+<fieldset id=tim><legend>Timer</legend><input id=td size=6 placeholder='5 or 4:30'> <input id=tl size=10 placeholder=label>
+<button onclick="post('/timer',{js:1,a:'start',d:td.value,l:tl.value})">Start</button> <button class=alt onclick="post('/timer',{js:1,a:'stop'})">Stop</button> <span id=tleft></span></fieldset>
+<fieldset><legend>Send a message</legend><input id=msg size=30 placeholder='HAPPY BIRTHDAY|PAUL'> <button onclick="post('/text',{js:1,t:msg.value});msg.value=''">Show</button></fieldset>
+<fieldset><legend>High scores</legend><select id=hsm onchange=draw()></select><table id=hst></table>
+<button class=alt onclick="if(confirm('Clear the high scores for '+hsm.value+'?'))go({a:'clearhs',machine:hsm.value})">Clear this machine</button></fieldset>
+<script>
+var S={};function $(i){return document.getElementById(i)}
+function fmt(n){return Number(n).toLocaleString('en-GB')}
+function post(u,o){return fetch(u,{method:'POST',body:new URLSearchParams(o)}).then(load)}
+function go(o){return post('/score/do',o)}
+function load(){return fetch('/score/state').then(r=>r.json()).then(s=>{S=s;draw()})}
+function draw(){var s=S,g=$('game'),h='';
+ $('nav').innerHTML=s.guest?'':'<p class=nav><a href=/>Home</a></p>';
+ if(!s.on){g.innerHTML='<p>The scorekeeper is turned off in Features.</p>';$('newg').style.display='none';}
+ else if(s.active||s.over){h+='<div class=row><b>'+(s.machine||'')+'</b> &nbsp; '+(s.over?'<b>GAME OVER</b>':'Ball <b>'+s.ball+'</b> of '+s.balls)+'</div>';
+  for(var p=0;p<s.players;p++){h+='<div class="pl'+(p==s.up&&!s.over?' up':'')+'"><div class=row><b>'+s.ini[p]+'</b> <span class=sc>'+fmt(s.score[p])+'</span>'+(s.made[p]?' &#9733; high score':'')+'</div>';
+   if(!s.over)h+='<div class=row><input class=s id=s'+p+' inputmode=numeric placeholder="new score"><button onclick="go({a:\'set\',p:'+p+',s:$(\'s'+p+'\').value})">Set</button>'+
+   '<button class=alt onclick="go({a:\'up\',p:'+p+'})">Up now</button></div>';h+='</div>'}
+  if(s.active)h+='<div class=row><button class=big onclick="go({a:\'next\'})">Next player</button><button class=alt onclick="go({a:\'ball\',d:-1})">Ball -</button><button class=alt onclick="go({a:\'ball\',d:1})">Ball +</button>'+
+   '<button class=big onclick="if(confirm(\'Game over? Scores go into the high score table.\'))go({a:\'over\'})">Game over</button><button class=alt onclick="if(confirm(\'Cancel without saving scores?\'))go({a:\'cancel\'})">Cancel</button></div>';
+  else h+='<p><button class=alt onclick="go({a:\'close\'})">Back to the clock</button></p>';
+  g.innerHTML=h;$('newg').style.display=s.active?'none':'';}
+ $('tim').style.display=s.timerOn?'':'none';$('tleft').textContent=s.timer||'';
+ var ms=$('machs'),sel=$('hsm'),cur=sel.value||s.machine||'';ms.innerHTML='';sel.innerHTML='';
+ s.machines.forEach(m=>{ms.innerHTML+='<option value="'+m+'">';sel.innerHTML+='<option'+(m==cur?' selected':'')+'>'+m+'</option>'});
+ var t='',list=(s.hs[sel.value]||[]);list.forEach((e,i)=>{t+='<tr><td>'+(i+1)+'</td><td><b>'+e[0]+'</b></td><td>'+fmt(e[1])+'</td><td><small>'+(e[2]||'')+'</small></td></tr>'});
+ $('hst').innerHTML=t||'<tr><td>No scores yet</td></tr>';}
+load();setInterval(()=>{if(!document.activeElement||document.activeElement.tagName!='INPUT')load()},3000);
+</script>)HTML";
+void handleScorePage() {
+  if (!pageOk(true)) return;
+  String h = PAGE_HEAD; h += SCORE_PAGE;
+  server.send(200, "text/html", h);
+}
+void handleScoreState() {
+  if (!pageOk(true)) return;
+  JsonDocument d;
+  d["on"] = featScore; d["guest"] = guestPages && !server.authenticate(ADMIN_USER, adminPass.c_str());
+  d["active"] = game.active; d["over"] = scoreOnScreen() && game.over;
+  d["players"] = game.players; d["up"] = game.up; d["ball"] = game.ball; d["balls"] = game.balls; d["machine"] = machineKey(game.machine);
+  for (int p = 0; p < 4; p++) { d["ini"].add(game.ini[p]); d["score"].add(game.score[p]); d["made"].add(game.madeTable[p]); }
+  d["timerOn"] = featTimer; d["timer"] = timer.running ? fmtClock((timerLeftMs() + 999) / 1000) + (timer.paused ? " paused" : " left") : String("");
+  std::vector<String> machs;
+  for (int i = 0; i < hsCount; i++) { String m = hiscores[i].mach; if (std::find(machs.begin(), machs.end(), m) == machs.end()) machs.push_back(m); }
+  for (auto& m : machs) {
+    d["machines"].add(m);
+    for (int i : machineScores(m)) {
+      JsonArray e = d["hs"][m].add<JsonArray>();
+      e.add(hiscores[i].ini); e.add(hiscores[i].score);
+      char b[16] = ""; time_t w = hiscores[i].when; struct tm t; localtime_r(&w, &t); if (w > 1700000000) strftime(b, sizeof(b), "%d %b %Y", &t);
+      e.add(b);
+    }
+  }
+  if (!d["machines"].is<JsonArray>()) d["machines"].to<JsonArray>();
+  if (!d["hs"].is<JsonObject>()) d["hs"].to<JsonObject>();
+  String out; serializeJson(d, out);
+  server.send(200, "application/json", out);
+}
+void handleScoreDo() {
+  if (!pageOk(true)) return;
+  if (!featScore) { server.send(403, "text/plain", "scorekeeper is off"); return; }
+  String a = server.arg("a");
+  int p = constrain((int)server.arg("p").toInt(), 0, 3);
+  if (a == "new") {
+    String in[4] = {server.arg("i0"), server.arg("i1"), server.arg("i2"), server.arg("i3")};
+    newGame(server.arg("players").toInt(), server.arg("balls").toInt(), server.arg("machine"), in);
+  } else if (a == "set" && game.active && p < game.players) {
+    int64_t v = parseScore(server.arg("s")); if (v >= 0) game.score[p] = v;
+  } else if (a == "up" && game.active && p < game.players) { game.up = p; }
+  else if (a == "next") nextPlayer();
+  else if (a == "ball" && game.active) game.ball = constrain(game.ball + (int)server.arg("d").toInt(), 1, game.balls);
+  else if (a == "over") endGame(true);
+  else if (a == "cancel") endGame(false);
+  else if (a == "close") { game.over = false; }
+  else if (a == "clearhs") clearHiScores(server.arg("machine"));
+  game.lastTouch = millis(); scoreDirty = true; mqttStateChanged();
+  if (!scoreOnScreen() && !player.active && !testActive) showCurrent();
+  server.send(200, "text/plain", "ok");
+}
+void handleTimer() {
+  if (!pageOk(true)) return;
+  String a = server.arg("a");
+  if (a == "start") startTimer(parseDuration(server.arg("d")), server.arg("l"));
+  else if (a == "pause") pauseTimer();
+  else stopTimer();
+  if (!timer.running && !player.active && !testActive) showCurrent();
+  if (server.hasArg("js")) server.send(200, "text/plain", "ok"); else redirectHome();
+}
+void handleInfoNow() { if (!adminOk()) return; showInfoNow(); redirectHome(); }
+
+void handleWifiPage() {
+  if (!adminOk()) return;
+  String h = PAGE_HEAD;
+  h += "<title>Runboard Wi-Fi</title><h2>Wi-Fi and password</h2>" + nav();
+  h += "<p>Connected to <b>" + esc(WiFi.SSID()) + "</b>, signal " + String(WiFi.RSSI()) + " dBm, IP " + WiFi.localIP().toString() + ", http://" + HOSTNAME + ".local</p>";
+  h += F("<fieldset><legend>Change Wi-Fi network</legend><p>This opens the <b>Runboard-Setup</b> hotspot (the Runboard keeps its current Wi-Fi until you pick a new one). "
+         "Join it from a phone, then choose the new network.</p><form method=post action=/wifi><button name=a value=hotspot>Open the setup hotspot</button></form>"
+         "<p><small>No access to this page? Hold the BOOT button on the ESP32 for 5 seconds: it forgets the Wi-Fi and opens the hotspot.</small></p></fieldset>"
+         "<fieldset><legend>Admin password</legend><form method=post action=/wifi>New password <input type=password name=p1> again <input type=password name=p2> "
+         "<button name=a value=pass>Change</button></form><small>Username stays <b>admin</b>. The Runboard restarts after a change.</small></fieldset>");
+  server.send(200, "text/html", h);
+}
+void handleWifiSave() {
+  if (!adminOk()) return;
+  String a = server.arg("a");
+  if (a == "hotspot") { startSetupAP(); server.send(200, "text/html", String(PAGE_HEAD) + "<p>Hotspot <b>Runboard-Setup</b> is open. Join it and go to http://192.168.4.1</p>"); return; }
+  if (a == "pass") {
+    String p1 = server.arg("p1"), p2 = server.arg("p2");
+    if (p1.length() < 4 || p1 != p2) { server.send(200, "text/html", String(PAGE_HEAD) + "<p class=bad>The passwords don't match or are shorter than 4 characters. <a href=/wifi>Back</a></p>"); return; }
+    adminPass = p1; saveCredentials();
+    server.send(200, "text/html", String(PAGE_HEAD) + "<meta http-equiv=refresh content='8;url=/'><p>Password changed. Restarting...</p>");
+    restartPending = true; restartAt = millis() + 1000; return;
+  }
+  redirectHome();
+}
+
+// Setup hotspot pages (only while the hotspot is open)
+String networkOptions() {
+  String o; int n = WiFi.scanNetworks();
+  std::vector<String> seen;
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i); if (!s.length() || std::find(seen.begin(), seen.end(), s) != seen.end()) continue;
+    seen.push_back(s); o += "<option value=\"" + esc(s) + "\">" + esc(s) + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
+  }
+  return o;
+}
+void handleSetup() {
+  if (!apMode) { redirectHome(); return; }
+  String h = PAGE_HEAD;
+  h += "<title>Runboard setup</title><h2>Runboard setup <small>v" FW_VERSION "</small></h2>"
+       "<form method=post action=/setup><fieldset><legend>Your Wi-Fi</legend>"
+       "Network <select name=ssid><option value=''>choose...</option>" + networkOptions() + "</select><br>"
+       "or type its name <input name=ssid2 size=20><br>Password <input type=password name=pass size=20></fieldset>";
+  bool hadWifi = wifiSsid.length() > 0;
+  h += "<fieldset><legend>Admin password</legend>";
+  if (hadWifi) h += "Current admin password <input type=password name=cur size=16><br><small>Needed because this Runboard is already set up.</small><br>";
+  h += "New admin password <input type=password name=apass size=16> <small>(username: admin; leave empty to keep the current one)</small></fieldset>"
+       "<button>Save and connect</button></form>";
+  server.send(200, "text/html", h);
+}
+void handleSetupSave() {
+  if (!apMode) { redirectHome(); return; }
+  if (wifiSsid.length() && server.arg("cur") != adminPass) { server.send(200, "text/html", String(PAGE_HEAD) + "<p class=bad>Wrong admin password. <a href=/setup>Back</a></p>"); return; }
+  String ssid = server.arg("ssid2"); ssid.trim(); if (!ssid.length()) ssid = server.arg("ssid");
+  if (!ssid.length()) { server.send(200, "text/html", String(PAGE_HEAD) + "<p class=bad>Choose a network. <a href=/setup>Back</a></p>"); return; }
+  wifiSsid = ssid; wifiPass = server.arg("pass");
+  if (server.arg("apass").length() >= 4) adminPass = server.arg("apass");
+  saveCredentials();
+  server.send(200, "text/html", String(PAGE_HEAD) + "<p>Saved. The Runboard restarts and joins <b>" + esc(ssid) + "</b>. "
+              "Reconnect your phone to your normal Wi-Fi, then open <b>http://runboard.local</b>. "
+              "If it can't join, the Runboard-Setup hotspot comes back after a minute.</p>");
+  restartPending = true; restartAt = millis() + 1500;
+}
+void handleNotFound() {
+  if (apMode) { server.sendHeader("Location", "http://192.168.4.1/setup"); server.send(302); return; }   // captive portal
+  server.send(404, "text/plain", "not found");
+}
+
+String pendingBin, pendingMd5;
+void handleUpdatesPage() {
+  if (!adminOk()) return;
+  String h = PAGE_HEAD;
+  h += "<title>Runboard updates</title><h2>Updates</h2>" + nav();
+  h += "<p>This Runboard runs version <b>" FW_VERSION "</b>.</p>";
+  if (updErr.length()) h += "<p class=bad>" + esc(updErr) + "</p>";
+  if (updLatest.length() && !updErr.length()) {
+    if (updAvail) {
+      h += "<p class=ok>Version <b>" + esc(updLatest) + "</b> is available" + (updDate.length() ? " (released " + esc(updDate) + ")" : String("")) + ".</p><pre>" + esc(updNotes) + "</pre>";
+      long inDays = autoInstallInDays();
+      if (inDays >= 9999) h += "<p>This release won't install by itself (it is new or on hold).</p>";
+      else if (autoUpdate) h += "<p>It installs by itself " + (inDays > 0 ? "after " + esc(updAutoAfter) : String("tonight")) + " (between 3 and 5 am) unless you install it now.</p>";
+      h += "<form method=post action=/updates><button name=a value=install>Install version " + esc(updLatest) + " now</button></form>";
+    }
+    else h += "<p class=ok>You have the latest version (" + esc(updLatest) + ").</p>";
+  }
+  h += "<form method=post action=/updates><button class=alt name=a value=check>Check for updates</button></form>";
+  h += "<fieldset><legend>Go back to an earlier version</legend>";
+  if (otaPending) h += "<p>This version is new and on trial: if it restarts in its first minute, the board goes back to the previous version by itself.</p>";
+  else if (canSwitchBack()) h += "<form method=post action=/updates onsubmit=\"return confirm('Switch back to the previous version and restart?')\"><button class=alt name=a value=rollback>Switch back to " +
+                                 (fwPrev.length() ? "v" + esc(fwPrev) : String("the previous version")) + "</button> <small>(instant, no download)</small></form>";
+  else h += "<p><small>There is no other version stored on the board.</small></p>";
+  if (previousReleases.size()) {
+    h += "<form method=post action=/updates>Or download <select name=ver>";
+    for (auto& r : previousReleases) h += "<option>" + esc(r.version) + "</option>";
+    h += "</select> <button class=alt name=a value=older>Install</button></form>";
+  } else if (updLatest.length()) h += "<p><small>No earlier releases are listed on the update site.</small></p>";
+  else h += "<p><small>Press Check for updates to see the earlier releases.</small></p>";
+  if (skipVer.length()) h += "<p><small>Version " + esc(skipVer) + " won't be installed automatically because you went back from it. <a href='#' onclick=\"fetch('/updates',{method:'POST',body:new URLSearchParams({a:'unskip'})}).then(()=>location.reload())\">Allow it again</a></small></p>";
+  h += "</fieldset>";
+  h += "<fieldset><legend>Where updates come from</legend><form method=post action=/updates>"
+       "Update address <input name=url size=50 value=\"" + esc(updateUrl) + "\"><br>" + chk("verify", updateVerify, "Check the website's security certificate (recommended)") +
+       chk("auto", autoUpdate, "Install updates automatically once a release has been out for 30 days") + "<small>(installs between 3 and 5 am, never during a game, timer or held message)</small><br>" +
+       "<button class=alt name=a value=save>Save</button></form></fieldset>"
+       "<fieldset><legend>Install a file by hand</legend><p>Have a <b>.bin</b> file? <a href=/update>Upload it here</a>.</p></fieldset>";
+  server.send(200, "text/html", h);
+}
+void handleUpdatesDo() {
+  if (!adminOk()) return;
+  String a = server.arg("a");
+  if (a == "save") {
+    updateUrl = server.arg("url"); updateUrl.trim(); updateVerify = server.hasArg("verify");
+    autoUpdate = server.hasArg("auto");
+    saveFeatures(); updLatest = ""; updAvail = false;
+  }
+  else if (a == "check") checkForUpdate();
+  else if (a == "unskip") setSkipVer("");
+  else if (a == "rollback") {
+    if (switchBack()) {
+      server.send(200, "text/html", String(PAGE_HEAD) + "<meta http-equiv=refresh content='20;url=/updates'><p>Switching back and restarting...</p>");
+      restartPending = true; restartAt = millis() + 1000; return;
+    }
+  } else if (a == "older") {
+    for (auto& r : previousReleases) if (r.version == server.arg("ver")) {
+      server.send(200, "text/html", String(PAGE_HEAD) + "<meta http-equiv=refresh content='60;url=/'><p>Installing version " + esc(r.version) + ". Watch the panel for the progress bar.</p>");
+      pendingBin = r.bin; pendingMd5 = r.md5; if (updAvail) setSkipVer(updLatest);
+      installPending = true; installAt = millis() + 500; return;
+    }
+  }
+  else if (a == "install") {
+    server.send(200, "text/html", String(PAGE_HEAD) + "<meta http-equiv=refresh content='60;url=/'><p>Installing version " + esc(updLatest) +
+                ". Watch the panel: it shows a progress bar, then restarts. This page reloads in a minute.</p>");
+    pendingBin = updBin; pendingMd5 = updMd5; if (skipVer == updLatest) setSkipVer("");
+    installPending = true; installAt = millis() + 500; return;
+  }
+  server.sendHeader("Location", "/updates"); server.send(303);
+}
+void serviceInstall() {
+  if (!installPending || (long)(millis() - installAt) < 0) return;
+  installPending = false;
+  if (installFrom(pendingBin, pendingMd5)) { delay(500); ESP.restart(); }
+}
+
+void redirectHome() { server.sendHeader("Location", "/"); server.send(303); }
+void handleText() {
+  if (!pageOk(true)) return;
+  uint8_t msg[ROWS][COLS]; textToBoard(server.arg("t"), msg);
+  showMessage(msg, "", 0, 1);
+  if (server.hasArg("js")) server.send(200, "text/plain", "ok"); else redirectHome();
+}
+void handleMode() {
+  if (!adminOk()) return;
+  if (server.arg("m") == "note") { enterNote(); armHold(); } else exitNote();
+  redirectHome();
+}
+void handlePlay() {
+  if (!adminOk()) return;
+  String a = server.arg("a"); a.trim(); int idx;
+  if (a == "random" && enabledAnims.size()) idx = enabledAnims[esp_random() % enabledAnims.size()];
+  else if (a.length() && isDigit(a[0])) idx = a.toInt();
+  else idx = findAnimByName(a);
+  if (idx > 0) startAnimation(idx);
+  redirectHome();
+}
+void handleTest() {
+  if (!adminOk()) return;
+  stopAnimation();
+  canvas.fillScreen(0);
+  for (int x = 0; x < W; x++) for (int y = 0; y < 8; y++) canvas.drawPixel(x, y, x / 8);   // 16-step ramp
+  canvas.drawRect(0, 0, W, H, 15);
+  canvas.setTextSize(1); canvas.setTextColor(15);
+  canvas.setCursor(4, 12); canvas.print("LEFT");
+  canvas.setCursor(W - 34, 12); canvas.print("RIGHT");
+  canvas.setCursor(4, 22); canvas.print("TOP-LEFT IS HERE ^");
+  present(false);
+  testActive = true; testUntil = millis() + 15000;   // keep the test pattern up for 15 s
+  redirectHome();
+}
+// Colour test: four bands of 8 blocks, 16 px wide.
+//  top: red getting brighter | 2nd: green getting brighter | 3rd: amber (red+green) getting brighter
+//  bottom: full-brightness mixes from pure red through orange, amber and yellow-green to pure green
+void drawColourTest() {
+  static const uint8_t RAMP[8] = {8, 16, 32, 56, 90, 140, 200, 255};
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+    int band = y / 8, step = x / 16; uint8_t r = 0, g = 0;
+    bool gap = (x % 16) == 15 || (y % 8) == 7;          // 1 px dark grid between blocks
+    if (!gap) {
+      uint8_t l = RAMP[step];
+      if (band == 0) r = l;
+      else if (band == 1) g = l;
+      else if (band == 2) { r = l; g = l; }
+      else { r = step <= 4 ? 255 : 255 - (step - 4) * 64; g = step >= 4 ? 255 : step * 64; }   // red..green crossfade
+    }
+    putPixel(x, y, r, g);
+  }
+  dma->flipDMABuffer();
+}
+void handleColourTest() {
+  if (!adminOk()) return;
+  stopAnimation();
+  drawColourTest();
+  testActive = true; testUntil = millis() + 30000;   // keep it up for 30 s
+  redirectHome();
+}
+
+// Start-up screen for 10 s: version, IP address, hostname
+void showStartupScreen() {
+  canvas.fillScreen(0);
+  canvas.setTextSize(1);
+  String l1 = "RUNBOARD v" FW_VERSION;
+  String l2 = WiFi.isConnected() ? WiFi.localIP().toString() : String("NO WIFI");
+  String l3 = String(HOSTNAME) + ".local";
+  String lines[3] = {l1, l2, l3}; uint8_t shade[3] = {15, 15, 11};
+  for (int i = 0; i < 3; i++) {
+    canvas.setTextColor(shade[i]);
+    canvas.setCursor((W - (int)lines[i].length() * 6 + 1) / 2, 1 + i * 11);
+    canvas.print(lines[i]);
+  }
+  present(false);
+  testActive = true; testUntil = millis() + 10000;
+}
+
+void handleSettings() {
+  if (!adminOk()) return;
+  apiKey       = server.arg("key"); apiKey.trim();
+  holdMin      = constrain((int)server.arg("holdmin").toInt(), 0, 1440);
+  brightness   = constrain((int)server.arg("bright").toInt(), 0, 255);
+  redGain      = constrain((int)server.arg("rgain").toInt(), 0, 100);
+  greenGain    = constrain((int)server.arg("ggain").toInt(), 0, 100);
+  colourMode   = constrain((int)server.arg("cmode").toInt(), 0, 2);
+  animEveryMin = constrain((int)server.arg("animevery").toInt(), 0, 1440);
+  animSpeedPct = constrain((int)server.arg("animspeed").toInt(), 10, 1000);
+  clock24      = server.hasArg("clock24");
+  flipEffect   = server.hasArg("flip");
+  flipMs       = constrain((int)server.arg("flipms").toInt(), 20, 1000);
+  flipSteps    = constrain((int)server.arg("flipsteps").toInt(), 1, 70);
+  invertData   = server.hasArg("invert");
+  swapPanels   = server.hasArg("swap");
+  int  newMHz   = server.arg("clkmhz").toInt();
+  if (newMHz != 8 && newMHz != 10 && newMHz != 16 && newMHz != 20) newMHz = clkMHz;
+  bool newPhase = server.hasArg("clkphase");
+  int  newBlank = server.hasArg("latblank") ? constrain((int)server.arg("latblank").toInt(), 1, 8) : latBlank;
+  bool timingChanged = newMHz != clkMHz || newPhase != clkPhase || newBlank != latBlank;
+  clkMHz = newMHz; clkPhase = newPhase; latBlank = newBlank;
+  saveSettings();
+  if (timingChanged) {   // the panel driver only takes these at start-up
+    server.send(200, "text/html", "<meta http-equiv=refresh content='8;url=/'><p>Saved. Restarting with the new panel timing. This page reloads in a few seconds.</p>");
+    restartPending = true; restartAt = millis() + 1000;
+    return;
+  }
+  if (noteMode) armHold();   // new hold time applies from now
+  dma->setBrightness8(brightness);
+  if (!player.active && !testActive) showCurrent();
+  mqttStateChanged();
+  server.sendHeader("Location", "/settings"); server.send(303);
+}
+
+// ---------------- setup / loop ----------------
+void setup() {
+  Serial.begin(115200);
+  Serial.println("Runboard v" FW_VERSION);
+  loadSettings();
+  loadFeatures();
+  loadHiScores();
+  checkOtaState();
+  savedAnimEvery = animEveryMin > 0 ? animEveryMin : 5;
+  memset(board, 0, sizeof(board)); memset(shown, 0, sizeof(shown)); memset(seam, 0, sizeof(seam));
+
+  HUB75_I2S_CFG::i2s_pins pins = {PIN_R1, PIN_G1, PIN_B1_UNUSED, PIN_R2, PIN_G2, PIN_B2_UNUSED,
+                                  PIN_A, PIN_B, PIN_C, PIN_D, -1 /*E*/, PIN_LAT, PIN_OE, PIN_CLK};
+  HUB75_I2S_CFG cfg(64, 32, 2, pins);
+  cfg.double_buff = true;
+  cfg.i2sspeed = (HUB75_I2S_CFG::clk_speed)(clkMHz * 1000000);
+  cfg.clkphase = clkPhase;
+  cfg.latch_blanking = latBlank;
+  Serial.printf("Panel timing: %d MHz, clkphase %d, latch blanking %d\n", clkMHz, (int)clkPhase, latBlank);
+  dma = new MatrixPanel_I2S_DMA(cfg);
+  if (!dma->begin()) Serial.println("Panel driver failed to start");
+  dma->setBrightness8(brightness);
+  canvas.cp437(true);
+  canvas.setTextWrap(false);
+  drawClock();
+
+  SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+  sdOk = SD.begin(PIN_SD_CS, SPI, 20000000);
+  if (sdOk) loadAnimIndex();
+  Serial.printf("SD %s, %d animations\n", sdOk ? "ok" : "not found", animTotal);
+
+  pinMode(0, INPUT_PULLUP);   // BOOT button: hold 5 s to forget the Wi-Fi
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  connectSaved();
+  configTzTime(UK_TZ, "pool.ntp.org", "time.google.com");
+  unsigned long t0 = millis();
+  while (!WiFi.isConnected() && millis() - t0 < 20000) { delay(100); serviceImprov(); if (millis() % 500 < 100) drawClock(); }
+  if (WiFi.isConnected() && !wifiSsid.length()) {   // carried over from older firmware: remember it
+    wifiSsid = WiFi.SSID(); wifiPass = WiFi.psk(); saveCredentials();
+  }
+  Serial.print("IP: "); Serial.println(WiFi.localIP());
+  { uint8_t mac[6]; WiFi.macAddress(mac); char id[20]; snprintf(id, sizeof(id), "runboard_%02x%02x%02x", mac[3], mac[4], mac[5]);
+    devId = id; mqBase = String("runboard/") + (id + 9); }
+  MDNS.begin(HOSTNAME);
+  MDNS.addService("http", "tcp", 80);
+
+  const char* hdrs[] = {"X-Vestaboard-Local-Api-Key"};
+  api.collectHeaders(hdrs, 1);
+  api.on("/local-api/message", HTTP_GET, apiGetMessage);
+  api.on("/local-api/message", HTTP_POST, apiPostMessage);
+  api.on("/local-api/enablement", HTTP_POST, apiEnablement);
+  api.on("/emu/mode", HTTP_POST, apiMode);
+  api.on("/local-api/text", HTTP_POST, apiPostText);
+  api.on("/local-api/animation", HTTP_POST, apiPostAnimation);
+  api.onNotFound(apiNotFound);
+  api.begin();
+
+  server.on("/", HTTP_GET, handleHome);
+  server.on("/settings", HTTP_GET, handleSettingsPage);
+  server.on("/features", HTTP_GET, handleFeaturesPage);
+  server.on("/features", HTTP_POST, handleFeaturesSave);
+  server.on("/score", HTTP_GET, handleScorePage);
+  server.on("/score/state", HTTP_GET, handleScoreState);
+  server.on("/score/do", HTTP_POST, handleScoreDo);
+  server.on("/timer", HTTP_POST, handleTimer);
+  server.on("/infonow", HTTP_POST, handleInfoNow);
+  server.on("/wifi", HTTP_GET, handleWifiPage);
+  server.on("/wifi", HTTP_POST, handleWifiSave);
+  server.on("/setup", HTTP_GET, handleSetup);
+  server.on("/setup", HTTP_POST, handleSetupSave);
+  server.on("/updates", HTTP_GET, handleUpdatesPage);
+  server.on("/updates", HTTP_POST, handleUpdatesDo);
+  server.onNotFound(handleNotFound);
+  server.on("/text", HTTP_POST, handleText);
+  server.on("/mode", HTTP_POST, handleMode);
+  server.on("/play", HTTP_POST, handlePlay);
+  server.on("/test", HTTP_POST, handleTest);
+  server.on("/colourtest", HTTP_POST, handleColourTest);
+  server.on("/settings", HTTP_POST, handleSettings);
+  httpUpdater.setup(&server, "/update", ADMIN_USER, adminPass.c_str());
+  server.begin();
+  if (WiFi.isConnected()) showStartupScreen(); else startSetupAP();
+
+  lastRandomAnim = millis();   // after a reboot: clock, blank last message
+}
+
+void loop() {
+  if (restartPending && (long)(millis() - restartAt) >= 0) ESP.restart();
+  server.handleClient();
+  api.handleClient();
+  serviceAnimation();
+  serviceDisplay();
+  serviceImprov();
+  serviceWifi();
+  serviceMqtt();
+  serviceLiveFetch();
+  serviceUpdateCheck();
+  serviceInstall();
+  serviceOtaConfirm();
+  static unsigned long lastWifi = 0;
+  if (!WiFi.isConnected() && millis() - lastWifi > 30000) { lastWifi = millis(); WiFi.reconnect(); }
+}
