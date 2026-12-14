@@ -121,6 +121,7 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
 - **1.2**: Pinball scorekeeper with high scores. Timers. Live info (weather, news, football, trains, countdown). Home Assistant. Wi-Fi setup hotspot. Check for updates, automatic updates after 30 days, and going back to an earlier version. Needs the Minimal SPIFFS partition scheme.
 - **1.2.1**: Diagnostics page: problems list, guided panel wire tests, event log, and a report you can download or email (with a board ID).
 - **1.2.2**: Live info, the scoreboard, timers and message letters follow the clock colour by default. On the Features page you can pick *Same as the clock*, *Mixed* or *Red only*, and tick or untick *Message letters in the clock colour*. Warnings (late trains, the last 10 seconds of a timer) stay red.
+- **1.2.3**: Brightness schedule on the Display page. Up to 6 periods, each with a start time, an end time, a brightness % and which days (every day, Mon-Fri or Sat-Sun). 0% switches the panels off, like the Run-DMD's dark time. Periods can cross midnight. Messages and Home Assistant wake a dark screen to 40% for a minute, and timers, games and tests stay visible. There's also a Home Assistant switch for the schedule.
 
 ## The web pages (http://runboard.local)
 - **Home**: send a message, start or stop a timer, show live info now, play an animation, and run the test patterns.
@@ -133,7 +134,7 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
   - A message that arrives during a game pops up for 15 seconds.
   - Tick *Scoreboard page works without the password* in Features to let guests on your Wi-Fi use it. That covers the scoreboard, timer and message boxes on that page only.
 - **Timer**: type `5` (minutes), `4:30` or `1:00:00`, with an optional label. The panel counts down in big digits and flashes TIME'S UP for 30 seconds at the end.
-- **Display**: brightness, colours, animations and panel timing (as before).
+- **Display**: brightness, the brightness schedule, colours, animations and panel timing.
 - **Features**: turn each feature on or off.
   - *Weather*: Open-Meteo, no key needed. Enter your latitude and longitude.
   - *News*: any RSS feed. It starts on BBC News.

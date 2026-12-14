@@ -100,8 +100,9 @@ const char* ADMIN_PASS = "runboard";
 // History: 1.0 = first Wi-Fi release, 1.1 = colour test, colour modes, start-up screen,
 // 1.2 = scorekeeper, timers, live info, Home Assistant, Wi-Fi setup hotspot, web updates,
 // 1.2.1 = Diagnostics page (status, problems, event log, report, guided panel tests),
-// 1.2.2 = live info, scoreboard, timer and message letters follow the clock colour.
-#define FW_VERSION "1.2.2"
+// 1.2.2 = live info, scoreboard, timer and message letters follow the clock colour,
+// 1.2.3 = brightness schedule (time periods with brightness %, 0% = dark time).
+#define FW_VERSION "1.2.3"
 
 const char* HOSTNAME = "runboard";        // runboard.local (rundmd.local is the old clock's time-sync add-on)
 const char* UK_TZ = "GMT0BST,M3.5.0/1,M10.5.0";
@@ -719,6 +720,7 @@ bool timerAlarmOn();
 bool overlayActive() { return scoreOnScreen() || timerOnScreen(); }
 bool noteOnTop() { return !timerAlarmOn() && (!overlayActive() || popupActive()); }
 void mqttStateChanged();
+void wakeScreen(); bool screenDark(); String scheduleStatus(); String scheduleRows(); void applyBrightness(bool force = false);
 
 // ---------------- scorekeeper ----------------
 struct Game {
@@ -1082,6 +1084,7 @@ void showMessage(const uint8_t msg[ROWS][COLS], const String& strategy, int step
   }
   armHold();
   if (overlayActive()) { popupOn = true; popupUntil = millis() + POPUP_MS; }   // pops up over the scoreboard/timer
+  wakeScreen(); applyBrightness();
   if (infoShowing()) endInfo();
   drawNote();
   mqttStateChanged();
@@ -1108,7 +1111,7 @@ void serviceDisplay() {
   if (noteMode) { serviceReveal(); serviceFlips(); return; }
   if (serviceInfo()) return;
   if (millis() - lastClockDraw >= 500) { lastClockDraw = millis(); drawClock(); }
-  if (animEveryMin > 0 && sdOk && enabledAnims.size() &&
+  if (animEveryMin > 0 && sdOk && enabledAnims.size() && !screenDark() &&
       millis() - lastRandomAnim >= (unsigned long)animEveryMin * 60000UL) {
     lastRandomAnim = millis();
     startAnimation(enabledAnims[esp_random() % enabledAnims.size()]);
@@ -1488,15 +1491,17 @@ String devId, mqBase;
 unsigned long mqttRetryAt = 0, mqttStateAt = 0; bool mqttDirty = true;
 void mqttStateChanged() { mqttDirty = true; }
 const char* COLOUR_NAMES[3] = {"One colour", "Fire", "Red to amber to green"};
-const char* FEAT_NAMES[8] = {"weather", "news", "football", "trains", "countdown", "scorekeeper", "timers", "animations"};
+const char* FEAT_NAMES[9] = {"weather", "news", "football", "trains", "countdown", "scorekeeper", "timers", "animations", "schedule"};
+extern bool schedOn; void saveSchedule();
 int savedAnimEvery = 5;
 bool* featPtr(int i) {
   switch (i) { case 0: return &featWeather; case 1: return &featNews; case 2: return &featFootball; case 3: return &featTrains;
                case 4: return &featCountdown; case 5: return &featScore; case 6: return &featTimer; }
   return nullptr;
 }
-bool featGet(int i) { bool* p = featPtr(i); return p ? *p : animEveryMin > 0; }
+bool featGet(int i) { if (i == 8) return schedOn; bool* p = featPtr(i); return p ? *p : animEveryMin > 0; }
 void featSet(int i, bool on) {
+  if (i == 8) { schedOn = on; saveSchedule(); applyBrightness(true); return; }
   bool* p = featPtr(i);
   if (p) *p = on;
   else if (on && animEveryMin == 0) animEveryMin = savedAnimEvery;
@@ -1520,7 +1525,7 @@ String stateJson() {
   d["showing"] = showingText();
   d["timer"] = timer.running ? fmtClock((timerLeftMs() + 999) / 1000) : String("off");
   d["message"] = boardText();
-  for (int i = 0; i < 8; i++) d[String("f_") + FEAT_NAMES[i]] = featGet(i) ? "ON" : "OFF";
+  for (int i = 0; i < 9; i++) d[String("f_") + FEAT_NAMES[i]] = featGet(i) ? "ON" : "OFF";
   String out; serializeJson(d, out); return out;
 }
 void haConfig(const char* comp, const String& obj, const String& extra) {
@@ -1542,8 +1547,8 @@ void mqttDiscovery() {
   haConfig("sensor", "showing", "\"name\":\"Showing\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.showing }}\",\"icon\":\"mdi:eye\"");
   haConfig("sensor", "timer_left", "\"name\":\"Timer\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.timer }}\",\"icon\":\"mdi:timer\"");
   haConfig("sensor", "last_message", "\"name\":\"Last message\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.message }}\",\"icon\":\"mdi:message\"");
-  for (int i = 0; i < 8; i++) {
-    String f = FEAT_NAMES[i]; String nice = f; nice.setCharAt(0, toupper(nice[0]));
+  for (int i = 0; i < 9; i++) {
+    String f = FEAT_NAMES[i]; String nice = i == 8 ? String("Brightness schedule") : f; nice.setCharAt(0, toupper(nice[0]));
     haConfig("switch", "f_" + f, "\"name\":\"" + nice + "\",\"cmd_t\":\"~/feature/" + f + "/set\",\"stat_t\":\"~/state\",\"val_tpl\":\"{{ value_json.f_" + f + " }}\",\"ent_cat\":\"config\"");
   }
 }
@@ -1866,6 +1871,7 @@ String showingText() {
 }
 void handleCommand(const String& what, const String& value) {
   String v = value; v.trim();
+  wakeScreen();
   if (what == "message") {
     uint8_t msg[ROWS][COLS]; textToBoard(v, msg); showMessage(msg, "", 0, 1);
   } else if (what == "timer") {
@@ -1875,7 +1881,7 @@ void handleCommand(const String& what, const String& value) {
     else if (l == "pause") pauseTimer();
     else startTimer(parseDuration(v), "");
   } else if (what == "brightness") {
-    brightness = constrain((int)v.toInt(), 0, 255); dma->setBrightness8(brightness); saveSettings();
+    brightness = constrain((int)v.toInt(), 0, 255); applyBrightness(true); saveSettings();
   } else if (what == "colour") {
     for (int i = 0; i < 3; i++) if (v == COLOUR_NAMES[i]) colourMode = i;
     saveSettings(); if (!player.active && !testActive) showCurrent();
@@ -1891,7 +1897,7 @@ void handleCommand(const String& what, const String& value) {
     if (idx > 0) startAnimation(idx);
   } else if (what.startsWith("feature/")) {
     String f = what.substring(8);
-    for (int i = 0; i < 8; i++) if (f == FEAT_NAMES[i]) featSet(i, v == "ON" || v == "on" || v == "1");
+    for (int i = 0; i < 9; i++) if (f == FEAT_NAMES[i]) featSet(i, v == "ON" || v == "on" || v == "1");
   }
   mqttStateChanged();
 }
@@ -1956,6 +1962,10 @@ void handleSettingsPage() {
        "API key <input name=key size=30 value=\"" + esc(apiKey) + "\"> <small>(for Mintyserver; empty = accept any key, testing only)</small><br>"
        "Hold the Note for <input type=number name=holdmin value=" + String(holdMin) + "> min after a message (0 = always show the Note)<br>"
        "Brightness (0-255) <input type=number name=bright value=" + String(brightness) + "><br>"
+       "<p><b>Brightness schedule</b> <small>(now: " + esc(scheduleStatus()) + ")</small><br>" + chk("schedOn", schedOn, "Use the schedule") +
+       "<small>Each period sets a % of the Brightness above; 0% switches the panels off. Outside every period it's 100%. "
+       "A period can cross midnight (e.g. 22:00 to 07:00). Leave From empty to remove a row. "
+       "Messages and Home Assistant wake a dark screen for a minute; timers and games stay visible.</small>" + scheduleRows() + "</p>"
        "<p><b>Clock and animation colour</b><br>"
        "<select name=cmode>" + cmodeOpt(0, "One colour (set below)") + cmodeOpt(1, "Fire: red to orange to yellow") + cmodeOpt(2, "Red to amber to green") + "</select><br>"
        "One colour: red % <input type=number name=rgain id=rg value=" + String(redGain) + "> green % <input type=number name=ggain id=gg value=" + String(greenGain) + "> "
@@ -2396,6 +2406,7 @@ String diagReport() {
   r += "Panel: " + String(clkMHz) + " MHz, clock phase " + (clkPhase ? "ticked" : "unticked") + ", latch blanking " + String(latBlank) +
        ", brightness " + String(brightness) + ", colour " + COLOUR_NAMES[constrain(colourMode, 0, 2)] + " (red " + String(redGain) + "% green " + String(greenGain) + "%)" +
        (invertData ? ", inverted" : "") + (swapPanels ? ", panels swapped" : "") + "\n";
+  r += "Brightness schedule: " + scheduleStatus() + "\n";
   r += "Mintyserver API key: " + String(apiKey.length() ? "set" : "NOT SET (accepts any key)") + "\n";
   r += "Home Assistant: " + mqttStatus() + "\n";
   auto feat = [&](const char* n, bool on, const String& e) { r += String(n) + ": " + (on ? (e.length() ? e : String("waiting for first fetch")) : String("off")) + "\n"; };
@@ -2458,6 +2469,132 @@ void handleDiagDo() {
   server.sendHeader("Location", "/diag"); server.send(303);
 }
 void handleDiagTxt() { if (!adminOk()) return; server.send(200, "text/plain", diagReport()); }
+
+// ---------------- brightness schedule ----------------
+// Up to SCHED_N periods "from-to = percent of the Brightness setting", on chosen days.
+// 0 % blanks the panels (like the Run-DMD's dark time). Outside every period: 100 %.
+// Messages, Home Assistant commands, timers, games and tests wake a blank or very dim screen.
+struct SchedPeriod { int from = -1, to = -1, pct = 100, days = 0; };   // minutes since midnight; days 0 = every day, 1 = Mon-Fri, 2 = Sat-Sun
+const int SCHED_N = 6;
+SchedPeriod sched[SCHED_N];
+bool schedOn = false;
+const int WAKE_PCT = 40;                 // a woken screen is at least this bright
+const unsigned long WAKE_MS = 60000;     // how long a message keeps a blank screen awake
+unsigned long wakeUntil = 0; bool wakeSet = false;
+int appliedBrightness = -1; int schedPct = 100; int schedIdx = -1;
+
+int parseHHMM(const String& s) {          // "8", "08:00", "8.30", "24:00" -> minutes, -1 if bad
+  String t = s; t.trim(); if (!t.length()) return -1;
+  int c = t.indexOf(':'); if (c < 0) c = t.indexOf('.');
+  int h = (c < 0 ? t : t.substring(0, c)).toInt(), m = c < 0 ? 0 : t.substring(c + 1).toInt();
+  if (h < 0 || h > 24 || m < 0 || m > 59 || (h == 24 && m)) return -1;
+  for (size_t i = 0; i < t.length(); i++) if (!isDigit(t[i]) && t[i] != ':' && t[i] != '.') return -1;
+  return h * 60 + m;
+}
+String fmtHHMM(int m) { if (m < 0) return ""; char b[8]; snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60); return b; }
+String schedToString() {                  // "480-840=100@0;..."
+  String s;
+  for (int i = 0; i < SCHED_N; i++) if (sched[i].from >= 0 && sched[i].to >= 0)
+    s += String(sched[i].from) + "-" + String(sched[i].to) + "=" + String(sched[i].pct) + "@" + String(sched[i].days) + ";";
+  return s;
+}
+void schedFromString(const String& s) {
+  for (int i = 0; i < SCHED_N; i++) sched[i] = SchedPeriod();
+  int i = 0, p = 0;
+  while (i < SCHED_N && p < (int)s.length()) {
+    int e = s.indexOf(';', p); if (e < 0) e = s.length();
+    String it = s.substring(p, e); p = e + 1;
+    int d = it.indexOf('-'), q = it.indexOf('='), a = it.indexOf('@');
+    if (d < 0 || q < 0 || a < 0) continue;
+    sched[i].from = it.substring(0, d).toInt(); sched[i].to = it.substring(d + 1, q).toInt();
+    sched[i].pct = constrain((int)it.substring(q + 1, a).toInt(), 0, 100); sched[i].days = constrain((int)it.substring(a + 1).toInt(), 0, 2);
+    i++;
+  }
+}
+// Paul's example, offered when nothing has been set yet
+const char* SCHED_EXAMPLE = "480-840=100@0;840-1020=50@0;1020-1320=100@0;1320-1440=30@0;0-480=0@0;";
+void loadSchedule() {
+  prefs.begin("runboard", true);
+  schedOn = prefs.getBool("schedOn", false);
+  String s = prefs.getString("sched", SCHED_EXAMPLE);
+  prefs.end();
+  schedFromString(s);
+}
+void saveSchedule() {
+  prefs.begin("runboard", false);
+  prefs.putBool("schedOn", schedOn); prefs.putString("sched", schedToString());
+  prefs.end();
+}
+bool dayMatches(int days, int wday) { return days == 0 || (days == 1 && wday >= 1 && wday <= 5) || (days == 2 && (wday == 0 || wday == 6)); }
+// Percent for a given local time; sets idx to the period used (-1 = none)
+int schedulePercent(int minute, int wday, int& idx) {
+  idx = -1;
+  for (int i = 0; i < SCHED_N; i++) {
+    const SchedPeriod& p = sched[i];
+    if (p.from < 0 || p.to < 0 || p.from == p.to) continue;
+    bool in; int day = wday;
+    if (p.from < p.to) in = minute >= p.from && minute < p.to;
+    else { in = minute >= p.from || minute < p.to; if (minute < p.to) day = (wday + 6) % 7; }   // crosses midnight: belongs to the day it started
+    if (in && dayMatches(p.days, day)) { idx = i; return p.pct; }
+  }
+  return 100;
+}
+void wakeScreen() { wakeSet = true; wakeUntil = millis() + WAKE_MS; }
+int currentPercent() {
+  schedPct = 100; schedIdx = -1;
+  if (schedOn && timeValid()) {
+    time_t n = time(nullptr); struct tm t; localtime_r(&n, &t);
+    schedPct = schedulePercent(t.tm_hour * 60 + t.tm_min, t.tm_wday, schedIdx);
+  }
+  int pct = schedPct;
+  bool awake = (wakeSet && (long)(millis() - wakeUntil) < 0) || timerAlarmOn() || timerOnScreen() || scoreOnScreen() || testActive || apMode;
+  if (awake && pct < WAKE_PCT) pct = WAKE_PCT;
+  return pct;
+}
+bool screenDark() { return currentPercent() == 0; }
+void applyBrightness(bool force) {
+  int b = brightness * currentPercent() / 100;
+  if (force || b != appliedBrightness) { appliedBrightness = b; dma->setBrightness8(b); }
+}
+void serviceBrightness() {
+  static unsigned long last = 0;
+  if (millis() - last < 1000) return;
+  last = millis();
+  applyBrightness();
+}
+String scheduleStatus() {
+  if (!schedOn) return "off (always " + String(brightness * 100 / 255) + "% of full)";
+  int pct = currentPercent();
+  String s = "on, now " + String(pct) + "%";
+  if (schedIdx >= 0) s += " (" + fmtHHMM(sched[schedIdx].from) + "-" + fmtHHMM(sched[schedIdx].to) + ")";
+  if (pct != schedPct) s += ", woken up";
+  return s;
+}
+String scheduleRows() {
+  String h = "<table><tr><th>From</th><th>To</th><th>Brightness</th><th>Days</th></tr>";
+  for (int i = 0; i < SCHED_N; i++) {
+    const SchedPeriod& p = sched[i]; String n = String(i);
+    h += "<tr><td><input type=time name=sf" + n + " value=\"" + fmtHHMM(p.from) + "\"></td>"
+         "<td><input type=time name=st" + n + " value=\"" + (p.to == 1440 ? String("00:00") : fmtHHMM(p.to)) + "\"></td>"
+         "<td><input type=number name=sp" + n + " min=0 max=100 value=" + String(p.from >= 0 ? p.pct : 100) + ">%</td>"
+         "<td><select name=sd" + n + "><option value=0" + (p.days == 0 ? " selected" : "") + ">every day</option>"
+         "<option value=1" + (p.days == 1 ? " selected" : "") + ">Mon-Fri</option><option value=2" + (p.days == 2 ? " selected" : "") + ">Sat-Sun</option></select></td></tr>";
+  }
+  return h + "</table>";
+}
+void readScheduleForm() {
+  schedOn = server.hasArg("schedOn");
+  for (int i = 0; i < SCHED_N; i++) {
+    String n = String(i);
+    int f = parseHHMM(server.arg(("sf" + n).c_str())), t = parseHHMM(server.arg(("st" + n).c_str()));
+    if (t == 0 && f > 0) t = 1440;                                  // "to 00:00" = midnight at the end of the day
+    if (f < 0 || t < 0) { sched[i] = SchedPeriod(); continue; }
+    sched[i].from = f; sched[i].to = t;
+    sched[i].pct = constrain((int)server.arg(("sp" + n).c_str()).toInt(), 0, 100);
+    sched[i].days = constrain((int)server.arg(("sd" + n).c_str()).toInt(), 0, 2);
+  }
+  saveSchedule();
+}
 
 void redirectHome() { server.sendHeader("Location", "/"); server.send(303); }
 void handleText() {
@@ -2567,7 +2704,8 @@ void handleSettings() {
     return;
   }
   if (noteMode) armHold();   // new hold time applies from now
-  dma->setBrightness8(brightness);
+  readScheduleForm();
+  applyBrightness(true);
   if (!player.active && !testActive) showCurrent();
   mqttStateChanged();
   server.sendHeader("Location", "/settings"); server.send(303);
@@ -2581,6 +2719,7 @@ void setup() {
   loadFeatures();
   loadHiScores();
   checkOtaState();
+  loadSchedule();
   savedAnimEvery = animEveryMin > 0 ? animEveryMin : 5;
   memset(board, 0, sizeof(board)); memset(shown, 0, sizeof(shown)); memset(seam, 0, sizeof(seam));
 
@@ -2678,6 +2817,7 @@ void loop() {
   serviceInstall();
   serviceOtaConfirm();
   serviceDiagTest();
+  serviceBrightness();
   static unsigned long lastWifi = 0;
   if (!WiFi.isConnected() && millis() - lastWifi > 30000) { lastWifi = millis(); WiFi.reconnect(); }
 }
