@@ -69,6 +69,8 @@ const char* ADMIN_USER = "admin";
 const char* ADMIN_PASS = "runboard";
 // Where "Check for updates" looks (can be changed on the Updates page)
 #define DEFAULT_UPDATE_URL "https://mintysoft2026.github.io/runboard/latest.json"
+// Where Diagnostics > "Send report by email" sends to
+#define SUPPORT_EMAIL "support@mintysoft.com"
 // The Local API key is NOT set here: type your own on the settings page
 // (http://runboard.local) and put the same key in Mintyserver's board list.
 // ==============================================================
@@ -96,8 +98,9 @@ const char* ADMIN_PASS = "runboard";
 
 // Firmware version: goes up by one with every release (shown at start-up and on the settings page).
 // History: 1.0 = first Wi-Fi release, 1.1 = colour test, colour modes, start-up screen,
-// 1.2 = scorekeeper, timers, live info, Home Assistant, Wi-Fi setup hotspot, web updates.
-#define FW_VERSION "1.2"
+// 1.2 = scorekeeper, timers, live info, Home Assistant, Wi-Fi setup hotspot, web updates,
+// 1.2.1 = Diagnostics page (status, problems, event log, report, guided panel tests).
+#define FW_VERSION "1.2.1"
 
 const char* HOSTNAME = "runboard";        // runboard.local (rundmd.local is the old clock's time-sync add-on)
 const char* UK_TZ = "GMT0BST,M3.5.0/1,M10.5.0";
@@ -553,6 +556,19 @@ bool serviceInfo(); void drawInfo(); void endInfo(); bool infoShowing(); void re
 // =====================================================================
 //  v1.2 features: scorekeeper, timers, live info, Home Assistant, Wi-Fi setup, updates
 // =====================================================================
+
+// ---------------- event log (Diagnostics page) ----------------
+const int LOG_MAX = 40; String logLines[LOG_MAX]; int logStart = 0, logCount = 0;
+void logEvent(const String& s) {
+  char ts[24];
+  time_t n = time(nullptr);
+  if (n > 1700000000) { struct tm t; localtime_r(&n, &t); strftime(ts, sizeof(ts), "%d %b %H:%M:%S", &t); }
+  else snprintf(ts, sizeof(ts), "+%lus", millis() / 1000);
+  String line = String(ts) + "  " + s;
+  Serial.println(line);
+  if (logCount < LOG_MAX) logLines[(logStart + logCount++) % LOG_MAX] = line;
+  else { logLines[logStart] = line; logStart = (logStart + 1) % LOG_MAX; }
+}
 
 // ---------------- small helpers ----------------
 String fmtScore(int64_t v) {            // 12345678 -> "12,345,678"
@@ -1302,10 +1318,11 @@ void serviceLiveFetch() {
   if (!wifiUp() || !timeValid() || liveBusyScreen()) return;
   unsigned long now = millis();
   // one fetch per pass so the web pages stay responsive
-  if (featWeather && (long)(now - nextWx) >= 0)        { fetchWeather();  nextWx    = millis() + (wx.ok ? 15UL : 5UL) * 60000UL; return; }
-  if (featNews && (long)(now - nextNews) >= 0)         { fetchNews();     nextNews  = millis() + (headlines.size() ? 20UL : 5UL) * 60000UL; return; }
-  if (featFootball && (long)(now - nextFoot) >= 0)     { fetchFootball(); nextFoot  = millis() + (footy.ok ? 30UL : 10UL) * 60000UL; return; }
-  if (featTrains && (long)(now - nextTrain) >= 0)      { fetchTrains();   nextTrain = millis() + 2UL * 60000UL; return; }
+  auto note = [](const char* n, const String& e) { if (!e.startsWith("ok")) logEvent(String(n) + ": " + e); };
+  if (featWeather && (long)(now - nextWx) >= 0)        { fetchWeather();  note("Weather", errWx);    nextWx    = millis() + (wx.ok ? 15UL : 5UL) * 60000UL; return; }
+  if (featNews && (long)(now - nextNews) >= 0)         { fetchNews();     note("News", errNews);     nextNews  = millis() + (headlines.size() ? 20UL : 5UL) * 60000UL; return; }
+  if (featFootball && (long)(now - nextFoot) >= 0)     { fetchFootball(); note("Football", errFoot); nextFoot  = millis() + (footy.ok ? 30UL : 10UL) * 60000UL; return; }
+  if (featTrains && (long)(now - nextTrain) >= 0)      { fetchTrains();   note("Trains", errTrain);  nextTrain = millis() + 2UL * 60000UL; return; }
 }
 void refetchAllSoon() { nextWx = nextNews = nextFoot = nextTrain = millis(); }
 
@@ -1531,7 +1548,9 @@ void serviceMqtt() {
     String will = mqBase + "/status";
     bool ok = mqUser.length() ? mqtt.connect(devId.c_str(), mqUser.c_str(), mqPass.c_str(), will.c_str(), 0, true, "offline")
                               : mqtt.connect(devId.c_str(), will.c_str(), 0, true, "offline");
-    if (!ok) return;
+    static int lastFail = 999;
+    if (!ok) { if (mqtt.state() != lastFail) { lastFail = mqtt.state(); logEvent("Home Assistant: can't connect to " + mqHost + " (state " + String(lastFail) + ")"); } return; }
+    lastFail = 999; logEvent("Home Assistant: connected to " + mqHost);
     mqtt.subscribe((mqBase + "/+/set").c_str());
     mqtt.subscribe((mqBase + "/feature/+/set").c_str());
     mqttDiscovery();
@@ -1570,13 +1589,14 @@ void startSetupAP() {
   WiFi.softAP(AP_NAME);
   dns.start(53, "*", WiFi.softAPIP());
   apMode = true; apConnectedSince = 0;
-  Serial.println("Setup hotspot Runboard-Setup started, http://192.168.4.1");
+  logEvent("Setup hotspot Runboard-Setup opened (http://192.168.4.1)");
   showSetupScreen();
   testActive = true; testUntil = millis() + 600000UL;   // keep the instructions up (10 min or until connected)
 }
 void stopSetupAP() {
   if (!apMode) return;
   dns.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_STA); apMode = false;
+  logEvent("Setup hotspot closed");
   testActive = false; showCurrent();
 }
 void connectSaved() {
@@ -1589,6 +1609,11 @@ void forgetWifi() {
   WiFi.disconnect(true, true);  // also wipe what the Wi-Fi chip remembers
 }
 void serviceWifi() {
+  static int was = -1;
+  int up = wifiUp();
+  if (up != was) { if (was != -1 || up) logEvent(up ? "Wi-Fi connected to " + WiFi.SSID() + " (" + String(WiFi.RSSI()) + " dBm), IP " + WiFi.localIP().toString() : String("Wi-Fi lost")); was = up; }
+  static bool timeLogged = false;
+  if (!timeLogged && timeValid()) { timeLogged = true; logEvent("Time set from the internet"); }
   if (apMode) {
     dns.processNextRequest();
     if (wifiUp()) {                                   // home Wi-Fi back: close the hotspot after a minute
@@ -1713,6 +1738,7 @@ bool checkForUpdate() {
   int code = httpGet(updateUrl, [&](HTTPClient& h) { JsonDocument d; if (!deserializeJson(d, h.getStream())) parsed = parseManifest(d); }, nullptr, "", updateVerify);
   if (code != 200) updErr = "could not read " + updateUrl + ": " + httpErr(code);
   else if (!parsed) updErr = "the update file is not in the expected format";
+  logEvent(updErr.length() ? "Update check: " + updErr : "Update check: latest is v" + updLatest);
   return code == 200 && parsed;
 }
 void drawProgress(int pct, const char* msg) {
@@ -1741,6 +1767,7 @@ bool installFrom(const String& bin, const String& md5) {
     done = true;
   }, nullptr, "", updateVerify);
   if (code != 200 && !updErr.length()) updErr = "download failed: " + httpErr(code);
+  logEvent(done ? "Update downloaded from " + bin : "Update failed: " + updErr);
   if (!done) { testActive = false; showCurrent(); return false; }
   drawProgress(100, "RESTARTING");
   return true;
@@ -1792,9 +1819,9 @@ void checkOtaState() {
 }
 void serviceOtaConfirm() {
   if (!otaPending) return;
-  if (millis() > 60000UL && wifiUp()) { esp_ota_mark_app_valid_cancel_rollback(); otaPending = false; Serial.println("New version confirmed"); }
+  if (millis() > 60000UL && wifiUp()) { esp_ota_mark_app_valid_cancel_rollback(); otaPending = false; logEvent("New version v" FW_VERSION " confirmed"); }
   else if (millis() > 300000UL && !wifiUp()) {      // no Wi-Fi for 5 minutes on a brand new version: go back
-    Serial.println("New version can't get on Wi-Fi: going back to the previous one");
+    logEvent("New version can't get on Wi-Fi: going back to the previous one");
     esp_ota_mark_app_invalid_rollback_and_reboot();
   }
 }
@@ -1864,7 +1891,7 @@ const char PAGE_HEAD[] = "<!doctype html><meta name=viewport content='width=devi
   ".nav a{margin-right:.8em}.ok{color:#6d6}.bad{color:#f66}</style>";
 String nav() {
   return "<p class=nav><a href=/>Home</a><a href=/score>Scoreboard</a><a href=/settings>Display</a><a href=/features>Features</a>"
-         "<a href=/wifi>Wi-Fi</a><a href=/updates>Updates</a></p>";
+         "<a href=/wifi>Wi-Fi</a><a href=/updates>Updates</a><a href=/diag>Diagnostics</a></p>";
 }
 String chk(const char* name, bool on, const char* label) {
   return String("<label><input type=checkbox name=") + name + " value=1" + (on ? " checked" : "") + "> " + label + "</label><br>";
@@ -2239,6 +2266,176 @@ void serviceInstall() {
   if (installFrom(pendingBin, pendingMd5)) { delay(500); ESP.restart(); }
 }
 
+// ---------------- diagnostics ----------------
+// /diag: status, event log, report download and guided panel tests that point at a wire.
+const char* resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power on";
+    case ESP_RST_SW:       return "restarted by the firmware (settings change or update)";
+    case ESP_RST_PANIC:    return "CRASH (firmware error)";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "CRASH (watchdog: the firmware got stuck)";
+    case ESP_RST_BROWNOUT: return "POWER DIP (brownout: the 5 V supply sagged)";
+    case ESP_RST_EXT:      return "reset button";
+    case ESP_RST_DEEPSLEEP:return "wake from sleep";
+    default:               return "unknown";
+  }
+}
+String uptimeText() {
+  unsigned long s = millis() / 1000; char b[32];
+  snprintf(b, sizeof(b), "%lud %luh %lum %lus", s / 86400, s / 3600 % 24, s / 60 % 60, s % 60);
+  return b;
+}
+String wifiQuality(int rssi) {
+  if (rssi >= -60) return "good"; if (rssi >= -70) return "fair"; if (rssi >= -80) return "weak"; return "very weak (move the router or the board)";
+}
+
+// Guided panel tests. Each one draws raw red/green straight to the panel (colour settings ignored).
+struct PanelTest { const char* key; const char* name; const char* expect; const char* ifWrong; };
+const PanelTest PANEL_TESTS[] = {
+  {"red", "All red", "Every dot lit red on both panels.",
+   "Top half dark or patchy: wire R1 (header pin 9, GPIO 26). Bottom half: wire R2 (pin 11, GPIO 14). One whole panel dark: the ribbon between the two panels."},
+  {"green", "All green", "Every dot lit green (on these panels green can look yellow-green).",
+   "Top half dark: wire G1 (pin 10, GPIO 25). Bottom half dark: wire G2 (pin 12, GPIO 27). Red showing as well: G and R wires touching, or the 74AHCT125 inputs swapped."},
+  {"halves", "Top red, bottom green", "Rows 1-16 red, rows 17-32 green.",
+   "Colours swapped top/bottom: R1/G1 and R2/G2 wires swapped. Both halves the same colour: R2/G2 joined to R1/G1."},
+  {"rowA", "Row line A", "Thin stripes: one row on, one row off, all the way down.",
+   "Solid block, or stripes twice as thick: wire A (pin 2, GPIO 32)."},
+  {"rowB", "Row line B", "Stripes two rows on, two rows off.",
+   "Solid, missing or one-row stripes: wire B (pin 4, GPIO 33)."},
+  {"rowC", "Row line C", "Stripes four rows on, four rows off.",
+   "Wrong stripe width: wire C (pin 6, GPIO 21)."},
+  {"rowD", "Row line D", "Rows 1-8 on, 9-16 off, 17-24 on, 25-32 off.",
+   "Wrong pattern: wire D (pin 8, GPIO 15)."},
+  {"cols", "Columns", "Thin vertical lines every 8 dots, straight and evenly spaced, on both panels.",
+   "Lines wobbly, doubled or the picture smeared sideways: wire CLK (pin 16, GPIO 16) or LAT (pin 14, GPIO 4); try a lower clock speed or tick/untick Clock phase on the Display page. Random dots everywhere: a ground wire."},
+  {"walk", "Moving dot", "One bright dot travelling left to right along the top row, then down.",
+   "Dot jumps, leaves a trail or appears in two places: CLK (pin 16) or LAT (pin 14) wiring; also try Latch blanking 8."},
+  {"bright", "Brightness steps", "8 blocks from very dim to full brightness, left to right.",
+   "All blocks the same, or nothing lit at all: wire OE (pin 7, GPIO 22). Picture flickers: power supply or ground."},
+  {"sides", "Left and right", "LEFT in red on the left panel, RIGHT in green on the right panel.",
+   "Words swapped: tick Swap left/right panels on the Display page. One side blank: the short ribbon between the panels."},
+};
+const int PANEL_TEST_N = sizeof(PANEL_TESTS) / sizeof(PANEL_TESTS[0]);
+String diagTestKey; unsigned long diagWalkAt = 0; int diagWalkPos = 0;
+
+void drawPanelTest(const String& key) {
+  canvas.fillScreen(0);
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+    uint8_t r = 0, g = 0; int row = y % 16;
+    if (key == "red") r = 255;
+    else if (key == "green") g = 255;
+    else if (key == "halves") { if (y < 16) r = 255; else g = 255; }
+    else if (key == "rowA") r = (y & 1) ? 0 : 255;
+    else if (key == "rowB") r = (row & 2) ? 0 : 255;
+    else if (key == "rowC") r = (row & 4) ? 0 : 255;
+    else if (key == "rowD") r = (row & 8) ? 0 : 255;
+    else if (key == "cols") r = (x % 8 == 0) ? 255 : 0;
+    else if (key == "walk") r = (y * W + x == diagWalkPos) ? 255 : 0;
+    else if (key == "bright") { static const uint8_t L[8] = {4, 12, 28, 52, 90, 140, 200, 255}; if (y > 3 && y < 28 && x % 16 < 14) r = L[x / 16]; }
+    putPixel(x, y, r, g);
+  }
+  if (key == "sides") {   // text through the info palette: red left, green right
+    infoText("LEFT", 8, 8, P_RED, 0, 2); infoText("RIGHT", 72, 8, P_GREEN, 0, 2);
+    present(true);
+    return;
+  }
+  dma->flipDMABuffer();
+}
+void startPanelTest(const String& key) {
+  stopAnimation(); diagTestKey = key; diagWalkPos = 0; diagWalkAt = millis();
+  drawPanelTest(key);
+  testActive = true; testUntil = millis() + 30000;
+  logEvent("Panel test: " + key);
+}
+void serviceDiagTest() {   // only the moving dot needs redrawing
+  if (!testActive || diagTestKey != "walk" || millis() - diagWalkAt < 40) return;
+  diagWalkAt = millis(); diagWalkPos = (diagWalkPos + 1) % (W * H); drawPanelTest("walk");
+}
+
+String boardId() { String s = devId.substring(9); s.toUpperCase(); return "RB-" + s; }   // from the ESP32's factory MAC, e.g. RB-A1B2C3
+String diagReport() {
+  String r = "Runboard diagnostics\n";
+  r += "Board ID: " + boardId() + "\n";
+  time_t now = time(nullptr); char ts[32]; struct tm t; localtime_r(&now, &t); strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &t);
+  r += "Firmware: v" FW_VERSION "\n";
+  r += "Time: " + String(timeValid() ? ts : "NOT SET (no internet time yet)") + "\n";
+  r += "Up for: " + uptimeText() + "\n";
+  r += "Last restart: " + String(resetReasonText()) + "\n";
+  r += "Update trial: " + String(otaPending ? "this version is new and not yet confirmed" : "confirmed") + "\n";
+  r += "Previous version: " + (fwPrev.length() ? fwPrev : String("unknown")) + "\n";
+  r += "Wi-Fi: " + (wifiUp() ? WiFi.SSID() + ", signal " + String(WiFi.RSSI()) + " dBm (" + wifiQuality(WiFi.RSSI()) + "), IP " + WiFi.localIP().toString() : String("NOT CONNECTED")) + "\n";
+  r += "Setup hotspot: " + String(apMode ? "OPEN (Runboard-Setup)" : "off") + "\n";
+  r += "Memory: " + String(ESP.getFreeHeap() / 1024) + " KB free, lowest " + String(ESP.getMinFreeHeap() / 1024) + " KB, biggest block " + String(ESP.getMaxAllocHeap() / 1024) + " KB\n";
+  r += "SD card: " + (sdOk ? String("found, ") + String(animTotal) + " animations (" + String((int)enabledAnims.size()) + " in rotation)" : String("NOT FOUND (check the card and the SD module wires)")) + "\n";
+  r += "Showing: " + showingText() + "\n";
+  r += "Panel: " + String(clkMHz) + " MHz, clock phase " + (clkPhase ? "ticked" : "unticked") + ", latch blanking " + String(latBlank) +
+       ", brightness " + String(brightness) + ", colour " + COLOUR_NAMES[constrain(colourMode, 0, 2)] + " (red " + String(redGain) + "% green " + String(greenGain) + "%)" +
+       (invertData ? ", inverted" : "") + (swapPanels ? ", panels swapped" : "") + "\n";
+  r += "Mintyserver API key: " + String(apiKey.length() ? "set" : "NOT SET (accepts any key)") + "\n";
+  r += "Home Assistant: " + mqttStatus() + "\n";
+  auto feat = [&](const char* n, bool on, const String& e) { r += String(n) + ": " + (on ? (e.length() ? e : String("waiting for first fetch")) : String("off")) + "\n"; };
+  feat("Weather", featWeather, errWx); feat("News", featNews, errNews); feat("Football", featFootball, errFoot); feat("Trains", featTrains, errTrain);
+  r += "Countdown: " + String(featCountdown ? cdName + " " + cdDate : String("off")) + "\n";
+  r += "Scorekeeper: " + String(featScore ? "on" : "off") + ", " + String(hsCount) + " high scores stored\n";
+  r += "Updates: " + updateUrl + (autoUpdate ? " (automatic on)" : " (automatic off)") + "\n";
+  r += "Last update check: " + (updErr.length() ? updErr : updLatest.length() ? "ok, latest is v" + updLatest + (updAvail ? " (available)" : " (up to date)") : String("not checked yet")) + "\n";
+  r += "\nRecent events (newest last):\n";
+  for (int i = 0; i < logCount; i++) r += logLines[(logStart + i) % LOG_MAX] + "\n";
+  return r;
+}
+// Plain-language problems found, for the top of the page
+std::vector<String> diagProblems() {
+  std::vector<String> p;
+  if (!wifiUp()) p.push_back("Not on Wi-Fi. Check the router, or hold BOOT for 5 seconds to set the Wi-Fi again.");
+  else if (WiFi.RSSI() < -80) p.push_back("The Wi-Fi signal is very weak (" + String(WiFi.RSSI()) + " dBm). Move the board or the router closer.");
+  if (!timeValid()) p.push_back("The clock hasn't got the time from the internet yet. It needs Wi-Fi with internet access.");
+  if (!sdOk) p.push_back("No microSD card found, so there are no animations. Check the card is in, and the SD module wires (SCK 18, MISO 19, MOSI 23, CS 13).");
+  esp_reset_reason_t rr = esp_reset_reason();
+  if (rr == ESP_RST_BROWNOUT) p.push_back("The last restart was a power dip. Use a 5 V supply of at least 4 A and thick wires to the panels.");
+  if (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) p.push_back("The last restart was a crash. Download the report below and send it to the firmware author.");
+  if (ESP.getMinFreeHeap() < 20000) p.push_back("Memory got low (" + String(ESP.getMinFreeHeap() / 1024) + " KB). Turning off some live info may help.");
+  if (featMqtt && !mqtt.connected()) p.push_back("Home Assistant is turned on but not connected: check the broker address, username and password on the Features page.");
+  auto bad = [&](bool on, const String& e, const char* n) { if (on && e.length() && !e.startsWith("ok")) p.push_back(String(n) + ": " + e); };
+  bad(featWeather, errWx, "Weather"); bad(featNews, errNews, "News"); bad(featFootball, errFoot, "Football"); bad(featTrains, errTrain, "Trains");
+  if (updErr.length()) p.push_back("Updates: " + updErr);
+  if (!apiKey.length()) p.push_back("No API key is set, so anyone on your Wi-Fi can send messages. Set one on the Display page.");
+  return p;
+}
+void handleDiagPage() {
+  if (!adminOk()) return;
+  String h = PAGE_HEAD;
+  h += "<title>Runboard diagnostics</title><h2>Diagnostics <small>" + boardId() + " &middot; v" FW_VERSION "</small></h2>" + nav();
+  std::vector<String> probs = diagProblems();
+  if (probs.empty()) h += "<p class=ok><b>No problems found.</b></p>";
+  else { h += "<fieldset><legend>Things to look at</legend><ul>"; for (auto& s : probs) h += "<li class=bad>" + esc(s) + "</li>"; h += "</ul></fieldset>"; }
+  h += "<fieldset><legend>Panel tests</legend><p>Each test shows for 30 seconds. Look at the panels and compare with what you should see.</p>";
+  for (int i = 0; i < PANEL_TEST_N; i++) {
+    const PanelTest& t = PANEL_TESTS[i];
+    h += "<form method=post action=/diag style='margin:.6em 0'><button class=alt name=t value=" + String(t.key) + ">" + t.name + "</button>"
+         "<br><small>You should see: " + esc(t.expect) + "<br>If not: " + esc(t.ifWrong) + "</small></form>";
+  }
+  h += "</fieldset>";
+  h += "<fieldset><legend>Status and recent events</legend><textarea id=rep rows=24 style='width:100%;font-family:monospace;font-size:.8em' readonly>" + esc(diagReport()) + "</textarea><br>"
+       "<button type=button onclick=sendRep()>Send report by email</button> "
+       "<a href=/diag.txt download=runboard-report.txt><button class=alt type=button>Download report</button></a> "
+       "<button class=alt type=button onclick=\"rep.select();document.execCommand('copy')\">Copy report</button>"
+       "<br><small>Send report opens your email app with the report filled in, addressed to " SUPPORT_EMAIL ". "
+       "It contains no passwords or keys. If it doesn't open, use Download or Copy and attach it to an email.</small></fieldset>"
+       "<script>function sendRep(){var t=rep.value;if(t.length>1700){var i=t.indexOf('Recent events');var ev=i>0?t.substring(i):'';"
+       "t=(i>0?t.substring(0,i):t).substring(0,1100)+'\\n'+ev.substring(Math.max(0,ev.length-550))+'\\n(shortened: Download report has the full text)';}"
+       "location.href='mailto:" SUPPORT_EMAIL "?subject='+encodeURIComponent('Runboard " + boardId() + " v" FW_VERSION "')+'&body='+encodeURIComponent('Describe the problem:\\n\\n\\n\\n---- report ----\\n'+t)}</script>";
+  server.send(200, "text/html", h);
+}
+void handleDiagDo() {
+  if (!adminOk()) return;
+  String k = server.arg("t");
+  for (int i = 0; i < PANEL_TEST_N; i++) if (k == PANEL_TESTS[i].key) startPanelTest(k);
+  server.sendHeader("Location", "/diag"); server.send(303);
+}
+void handleDiagTxt() { if (!adminOk()) return; server.send(200, "text/plain", diagReport()); }
+
 void redirectHome() { server.sendHeader("Location", "/"); server.send(303); }
 void handleText() {
   if (!pageOk(true)) return;
@@ -2394,7 +2591,8 @@ void setup() {
   if (WiFi.isConnected() && !wifiSsid.length()) {   // carried over from older firmware: remember it
     wifiSsid = WiFi.SSID(); wifiPass = WiFi.psk(); saveCredentials();
   }
-  Serial.print("IP: "); Serial.println(WiFi.localIP());
+  logEvent("Started v" FW_VERSION ", last restart: " + String(resetReasonText()));
+  if (!WiFi.isConnected()) logEvent("Wi-Fi not connected after 20 s");
   { uint8_t mac[6]; WiFi.macAddress(mac); char id[20]; snprintf(id, sizeof(id), "runboard_%02x%02x%02x", mac[3], mac[4], mac[5]);
     devId = id; mqBase = String("runboard/") + (id + 9); }
   MDNS.begin(HOSTNAME);
@@ -2426,6 +2624,9 @@ void setup() {
   server.on("/setup", HTTP_POST, handleSetupSave);
   server.on("/updates", HTTP_GET, handleUpdatesPage);
   server.on("/updates", HTTP_POST, handleUpdatesDo);
+  server.on("/diag", HTTP_GET, handleDiagPage);
+  server.on("/diag", HTTP_POST, handleDiagDo);
+  server.on("/diag.txt", HTTP_GET, handleDiagTxt);
   server.onNotFound(handleNotFound);
   server.on("/text", HTTP_POST, handleText);
   server.on("/mode", HTTP_POST, handleMode);
@@ -2453,6 +2654,7 @@ void loop() {
   serviceUpdateCheck();
   serviceInstall();
   serviceOtaConfirm();
+  serviceDiagTest();
   static unsigned long lastWifi = 0;
   if (!WiFi.isConnected() && millis() - lastWifi > 30000) { lastWifi = millis(); WiFi.reconnect(); }
 }

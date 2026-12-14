@@ -119,6 +119,7 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
 
 - **1.1**: Colour test button. Colour modes (one colour, Fire, Red to amber to green) with quick picks. 10-second start-up screen.
 - **1.2**: Pinball scorekeeper with high scores. Timers. Live info (weather, news, football, trains, countdown). Home Assistant. Wi-Fi setup hotspot. Check for updates, automatic updates after 30 days, and going back to an earlier version. Needs the Minimal SPIFFS partition scheme.
+- **1.2.1**: Diagnostics page: problems list, guided panel wire tests, event log, and a report you can download or email (with a board ID).
 
 ## The web pages (http://runboard.local)
 - **Home**: send a message, start or stop a timer, show live info now, play an animation, and run the test patterns.
@@ -142,6 +143,11 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
   - *Red only* puts the live screens, scoreboard and timer in red.
   - *Home Assistant*: enter your MQTT broker (the Mosquitto add-on), username and password. The Runboard appears as a device with a message box, a timer, brightness, colour, display mode, animations, an on/off switch for each feature, and a few sensors.
 - **Wi-Fi**: open the setup hotspot, or change the admin password.
+- **Diagnostics** (`/diag`):
+  - The top of the page lists problems in plain words: no Wi-Fi, weak signal, no internet time, no SD card, last restart was a crash or a power dip, low memory, Home Assistant not connected, live info errors, update errors, no API key.
+  - Panel tests run for 30 s each: all red, all green, top/bottom halves, row lines A to D, columns, a moving dot, brightness steps and left/right. Each test says what you should see and which wire to check if you don't (header pin and GPIO).
+  - The full status and the last 40 events can be downloaded, copied, or sent by email with **Send report by email**. That opens the phone's email app addressed to support@mintysoft.com (`SUPPORT_EMAIL` in the code), with the subject "Runboard RB-xxxxxx vX.Y.Z" and the report in the body. The report contains no passwords or keys.
+  - The board ID (RB- plus the last 6 digits of the ESP32's MAC address) is shown on the page.
 - **Updates**:
   - **Check for updates** reads the update address. It starts on `https://mintysoft2026.github.io/runboard/latest.json` and you can change it.
   - **Install** downloads the new version with a progress bar on the panel.
