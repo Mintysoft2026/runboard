@@ -120,6 +120,7 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
 - **1.1**: Colour test button. Colour modes (one colour, Fire, Red to amber to green) with quick picks. 10-second start-up screen.
 - **1.2**: Pinball scorekeeper with high scores. Timers. Live info (weather, news, football, trains, countdown). Home Assistant. Wi-Fi setup hotspot. Check for updates, automatic updates after 30 days, and going back to an earlier version. Needs the Minimal SPIFFS partition scheme.
 - **1.2.1**: Diagnostics page: problems list, guided panel wire tests, event log, and a report you can download or email (with a board ID).
+- **1.2.2**: Live info, the scoreboard, timers and message letters follow the clock colour by default. On the Features page you can pick *Same as the clock*, *Mixed* or *Red only*, and tick or untick *Message letters in the clock colour*. Warnings (late trains, the last 10 seconds of a timer) stay red.
 
 ## The web pages (http://runboard.local)
 - **Home**: send a message, start or stop a timer, show live info now, play an animation, and run the test patterns.
@@ -140,7 +141,7 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
   - *Trains*: needs a free key from raildata.org.uk ("Live Departure Board") and a station code.
   - *Countdown*: a name and a date.
   - Live screens show on the clock every few minutes, one at a time.
-  - *Red only* puts the live screens, scoreboard and timer in red.
+  - *Colours*: the live screens, scoreboard and timer follow the clock colour by default, with dimmer headings. You can also choose *Mixed* (amber, orange, green, red) or *Red only*.
   - *Home Assistant*: enter your MQTT broker (the Mosquitto add-on), username and password. The Runboard appears as a device with a message box, a timer, brightness, colour, display mode, animations, an on/off switch for each feature, and a few sensors.
 - **Wi-Fi**: open the setup hotspot, or change the admin password.
 - **Diagnostics** (`/diag`):

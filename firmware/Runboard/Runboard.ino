@@ -99,8 +99,9 @@ const char* ADMIN_PASS = "runboard";
 // Firmware version: goes up by one with every release (shown at start-up and on the settings page).
 // History: 1.0 = first Wi-Fi release, 1.1 = colour test, colour modes, start-up screen,
 // 1.2 = scorekeeper, timers, live info, Home Assistant, Wi-Fi setup hotspot, web updates,
-// 1.2.1 = Diagnostics page (status, problems, event log, report, guided panel tests).
-#define FW_VERSION "1.2.1"
+// 1.2.1 = Diagnostics page (status, problems, event log, report, guided panel tests),
+// 1.2.2 = live info, scoreboard, timer and message letters follow the clock colour.
+#define FW_VERSION "1.2.2"
 
 const char* HOSTNAME = "runboard";        // runboard.local (rundmd.local is the old clock's time-sync add-on)
 const char* UK_TZ = "GMT0BST,M3.5.0/1,M10.5.0";
@@ -136,7 +137,9 @@ int  clkMHz;          // 8, 10, 16 or 20: speed of the CLK line (lower = more to
 bool clkPhase;       // true = data changes on the falling clock edge (library default)
 int  latBlank;        // 1..8 clock pulses of blanking around each latch (more = fewer stray dots)
 bool restartPending = false; unsigned long restartAt = 0;
-bool infoMono = false;  // live info, scoreboard and timer screens in red only
+bool infoMono = false;  // (old setting) live info, scoreboard and timer screens in red only
+int  infoColours = 0;   // live info, scoreboard, timer: 0 = same as the clock, 1 = mixed colours, 2 = red only
+bool noteFollow = true; // message letters in the clock colour instead of the spec's amber
 
 void loadSettings() {
   prefs.begin("runboard", true);
@@ -215,12 +218,23 @@ void putPixel(int x, int y, uint8_t r, uint8_t g) {
   dma->drawPixelRGB888(swapPanels ? (x + 64) % W : x, y, r, g, 0);
 }
 
+void shadeColour(uint8_t s, uint8_t& r, uint8_t& g);
+// The clock's colour: main = its brightest shade (big digits), else a dimmer shade (headings)
+void clockColour(bool main, uint8_t& r, uint8_t& g) { shadeColour(main ? 15 : 12, r, g); if (!r && !g) { r = main ? 255 : 113; } }
+// Info palette (live info, scoreboard, timer) -> red/green, per the colour setting
+void infoColour(uint8_t v, uint8_t& r, uint8_t& g) {
+  if (v == 0) return;
+  if (infoColours == 2) { r = max(r, g); g = 0; return; }
+  if (infoColours == 1) return;                     // mixed: palette as drawn
+  if (v == P_RED) return;                           // warnings (late trains, last seconds) stay red
+  clockColour(!(v == P_ORANGE || v == P_DIMRED || v == P_DIMGREEN), r, g);
+}
 void present(bool note, bool info = false) {
   uint8_t* buf = canvas.getBuffer();
   for (int y = 0; y < H; y++) {
     for (int x = 0; x < W; x++) {
       uint8_t v = buf[y * W + x], r, g;
-      if (note) { v = v < P_COUNT ? v : 0; r = NOTE_PAL[v][0]; g = NOTE_PAL[v][1]; if (info && infoMono) { r = max(r, g); g = 0; } }
+      if (note) { v = v < P_COUNT ? v : 0; r = NOTE_PAL[v][0]; g = NOTE_PAL[v][1]; if (info) infoColour(v, r, g); else if (noteFollow && v == P_TEXT) clockColour(true, r, g); }
       else shadeColour(v & 15, r, g);
       putPixel(x, y, r, g);
     }
@@ -606,7 +620,10 @@ bool featScore, featTimer, featWeather, featNews, featFootball, featTrains, feat
 bool guestPages;          // scorekeeper/timer/message pages need no password
 int  infoEveryMin;        // show the next live-info screen every N minutes on the clock (0 = only on request)
 int  infoSecs;            // seconds each info screen stays up
-uint8_t colUp, colOther;  // scoreboard colours (NOTE_PAL index)
+uint8_t colUp, colOther;  // scoreboard colours (NOTE_PAL index), used with Mixed colours
+extern int infoColours;
+uint8_t upCol() { return infoColours == 1 ? colUp : P_TEXT; }
+uint8_t otherCol() { return infoColours == 1 ? colOther : P_DIMRED; }
 // Live info settings
 String wxLat, wxLon, wxPlace;
 String newsUrl;
@@ -633,6 +650,8 @@ void loadFeatures() {
   featMqtt     = prefs.getBool("fMqtt", false);
   guestPages   = prefs.getBool("guest", false);
   infoMono     = prefs.getBool("imono", false);
+  infoColours  = prefs.getInt("icol", infoMono ? 2 : 0);
+  noteFollow   = prefs.getBool("nfollow", true);
   infoEveryMin = prefs.getInt("ievery", 2);
   infoSecs     = prefs.getInt("isecs", 10);
   colUp        = prefs.getInt("colUp", P_TEXT);
@@ -669,7 +688,7 @@ void saveFeatures() {
   prefs.putBool("fWx", featWeather);    prefs.putBool("fNews", featNews);
   prefs.putBool("fFoot", featFootball); prefs.putBool("fTrain", featTrains);
   prefs.putBool("fCount", featCountdown); prefs.putBool("fMqtt", featMqtt);
-  prefs.putBool("guest", guestPages);   prefs.putBool("imono", infoMono);
+  prefs.putBool("guest", guestPages);   prefs.putBool("imono", infoColours == 2); prefs.putInt("icol", infoColours); prefs.putBool("nfollow", noteFollow);
   prefs.putInt("ievery", infoEveryMin); prefs.putInt("isecs", infoSecs);
   prefs.putInt("colUp", colUp);         prefs.putInt("colOther", colOther);
   prefs.putString("wxLat", wxLat); prefs.putString("wxLon", wxLon); prefs.putString("wxPlace", wxPlace);
@@ -784,7 +803,7 @@ void drawScore() {
   if (big) {
     infoText(head, 0, 0, P_ORANGE, 0);
     if (mach.length() && (int)(mach.length() + head.length()) < 21) infoText(mach, 0, 0, P_DIMRED, 2);
-    infoText(fmtScore(game.score[0]), 0, 12, game.madeTable[0] ? P_GREEN : colUp, 1, 2);
+    infoText(fmtScore(game.score[0]), 0, 12, game.madeTable[0] ? P_GREEN : upCol(), 1, 2);
     if (game.over && game.madeTable[0]) infoText("HIGH SCORE!", 0, 0, P_GREEN, 2);
   } else {
     int y = 0;
@@ -795,7 +814,7 @@ void drawScore() {
     }
     for (int p = 0; p < n; p++, y += 8) {
       bool isUp = !game.over && p == game.up;
-      uint8_t c = game.over ? (game.madeTable[p] ? P_GREEN : colOther) : (isUp ? colUp : colOther);
+      uint8_t c = game.over ? (game.madeTable[p] ? P_GREEN : otherCol()) : (isUp ? upCol() : otherCol());
       String left = String(isUp ? ">" : (game.over && game.madeTable[p] ? "*" : " ")) + upperAscii(game.ini[p], 3);
       infoText(left, 0, y, c, 0);
       infoText(fmtScore(game.score[p]), 0, y, c, 2);
@@ -876,7 +895,7 @@ void drawTimer() {
   bool small = t.length() > 7;
   int size = small ? 2 : 3;
   bool blinkOff = timer.paused && (millis() / 500) % 2;
-  if (!blinkOff) infoText(t, 0, timer.label.length() ? 0 : 4, secs <= 10 ? P_RED : colUp, 1, size);
+  if (!blinkOff) infoText(t, 0, timer.label.length() ? 0 : 4, secs <= 10 ? P_RED : upCol(), 1, size);
   if (timer.label.length()) infoText(timer.label, 0, 24, P_ORANGE, 1);
   present(true, true);
 }
@@ -1353,7 +1372,7 @@ void drawWeather() {
   infoText("WEATHER", 0, 0, P_ORANGE);
   infoText(upperAscii(wxPlace, 12), 0, 0, P_DIMRED, 2);
   String t = String((int)lroundf(wx.temp)) + (char)248 + "C";
-  infoText(t, 0, 9, colUp, 0, 2);
+  infoText(t, 0, 9, upCol(), 0, 2);
   String cond = wmoText(wx.code);
   infoText(cond.length() > 12 ? cond.substring(0, 12) : cond, 54, 9, P_TEXT);
   infoText("HI " + String((int)lroundf(wx.hi)) + " LO " + String((int)lroundf(wx.lo)), 54, 17, P_ORANGE);
@@ -1368,7 +1387,7 @@ void drawNews() {
   infoText(String(newsIdx % headlines.size() + 1) + "/" + String((int)headlines.size()), 0, 0, P_DIMRED, 2);
   long px = (long)(millis() - infoStart) * 60 / 1000;           // 60 pixels a second
   int x = W - (int)px;
-  canvas.setTextSize(2); canvas.setTextColor(colUp); canvas.setCursor(x, 12); canvas.print(h);
+  canvas.setTextSize(2); canvas.setTextColor(upCol()); canvas.setCursor(x, 12); canvas.print(h);
   present(true, true);
   if (x + (int)h.length() * 12 < 0) {                            // this headline has gone past
     newsIdx++; newsShown++; infoStart = millis();
@@ -1379,11 +1398,11 @@ void drawFootball() {
   int y = 0;
   if (footy.last.length()) {
     infoText("LAST " + footy.lastWhen, 0, y, P_ORANGE); y += 8;
-    infoText(footy.last, 0, y, colUp, 1); y += 8;
+    infoText(footy.last, 0, y, upCol(), 1); y += 8;
   }
   if (footy.next.length()) {
     infoText((footy.nextWhen == "LIVE" ? String("LIVE NOW") : "NEXT " + footy.nextWhen), 0, y, P_ORANGE); y += 8;
-    infoText(footy.next, 0, y, footy.nextWhen == "LIVE" ? P_GREEN : colUp, 1);
+    infoText(footy.next, 0, y, footy.nextWhen == "LIVE" ? P_GREEN : upCol(), 1);
   }
   present(true, true);
 }
@@ -1394,13 +1413,13 @@ void drawTrains() {
   int y = 8;
   for (auto& t : trains) {
     String e = t.etd; e.toUpperCase();
-    String right; uint8_t c = colUp;
+    String right; uint8_t c = upCol();
     if (e == "ON TIME") right = t.plat.length() ? "P" + t.plat : String("OK");
     else if (e == "CANCELLED") { right = "CANC"; c = P_RED; }
     else if (e == "DELAYED") { right = "LATE"; c = P_RED; }
     else { right = e.substring(0, 5); c = P_RED; }
     int room = 21 - 6 - (int)right.length() - 1;
-    infoText(t.std + " " + t.dest.substring(0, max(room, 1)), 0, y, colUp);
+    infoText(t.std + " " + t.dest.substring(0, max(room, 1)), 0, y, upCol());
     infoText(right, 0, y, c, 2);
     y += 8;
   }
@@ -1411,7 +1430,7 @@ void drawCountdown() {
   long d = countdownDays();
   infoText(upperAscii(cdName, 21), 0, 2, P_ORANGE, 1);
   String big = d == 0 ? String("TODAY!") : d == 1 ? String("TOMORROW") : String(d) + " DAYS";
-  infoText(big, 0, 14, colUp, 1, big.length() <= 10 ? 2 : 1);
+  infoText(big, 0, 14, upCol(), 1, big.length() <= 10 ? 2 : 1);
   present(true, true);
 }
 void drawInfo() {
@@ -1579,7 +1598,7 @@ void showSetupScreen() {
   canvas.fillScreen(0);
   infoText("WIFI SETUP", 0, 0, P_ORANGE, 1);
   infoText("JOIN WIFI NETWORK", 0, 9, P_TEXT, 1);
-  infoText("RUNBOARD-SETUP", 0, 17, colUp, 1);
+  infoText("RUNBOARD-SETUP", 0, 17, upCol(), 1);
   infoText("THEN OPEN 192.168.4.1", 0, 25, P_TEXT, 1);
   present(true, true);
 }
@@ -1972,10 +1991,14 @@ void handleFeaturesPage() {
   h += "<title>Runboard features</title><h2>Features</h2>" + nav() + "<form method=post action=/features>";
   h += "<fieldset><legend>Scoreboard and timer</legend>" + chk("fScore", featScore, "Pinball scorekeeper") + chk("fTimer", featTimer, "Timers") +
        chk("guest", guestPages, "Scoreboard page works without the password (for guests on your Wi-Fi)") +
-       "Colour of the player who is up " + colOpt("colUp", colUp) + " other players " + colOpt("colOther", colOther) + "</fieldset>";
+       "Colour of the player who is up " + colOpt("colUp", colUp) + " other players " + colOpt("colOther", colOther) + " <small>(used with Mixed colours)</small></fieldset>";
   h += "<fieldset><legend>Live info</legend>"
        "Show the next live screen every <input type=number name=ievery value=" + String(infoEveryMin) + "> min on the clock (0 = only when asked), "
-       "for <input type=number name=isecs value=" + String(infoSecs) + "> s<br>" + chk("imono", infoMono, "Live info, scoreboard and timer in red only") +
+       "for <input type=number name=isecs value=" + String(infoSecs) + "> s<br>"
+       "Colours of live info, scoreboard and timer <select name=icol><option value=0" + String(infoColours == 0 ? " selected" : "") + ">Same as the clock</option>"
+       "<option value=1" + String(infoColours == 1 ? " selected" : "") + ">Mixed (amber, orange, green, red)</option><option value=2" + String(infoColours == 2 ? " selected" : "") + ">Red only</option></select><br>"
+       "<small>Same as the clock: headings a little dimmer; warnings (late trains, the last 10 seconds of a timer) stay red.</small><br>" +
+       chk("nfollow", noteFollow, "Message letters in the clock colour (untick for the Vestaboard spec's amber)") +
        "<p>" + chk("fWx", featWeather, "<b>Weather</b> (Open-Meteo, no key needed)") + status(featWeather ? errWx : "") +
        "Latitude <input name=wxLat size=7 value=\"" + esc(wxLat) + "\"> Longitude <input name=wxLon size=7 value=\"" + esc(wxLon) + "\"> Place name <input name=wxPlace size=10 value=\"" + esc(wxPlace) + "\"><br>"
        "<small>Find your latitude and longitude by right-clicking your town in Google Maps.</small></p>"
@@ -1999,7 +2022,7 @@ void handleFeaturesSave() {
   featScore = server.hasArg("fScore"); featTimer = server.hasArg("fTimer"); guestPages = server.hasArg("guest");
   featWeather = server.hasArg("fWx"); featNews = server.hasArg("fNews"); featFootball = server.hasArg("fFoot");
   featTrains = server.hasArg("fTrain"); featCountdown = server.hasArg("fCount"); featMqtt = server.hasArg("fMqtt");
-  infoMono = server.hasArg("imono");
+  infoColours = constrain((int)server.arg("icol").toInt(), 0, 2); noteFollow = server.hasArg("nfollow");
   infoEveryMin = constrain((int)server.arg("ievery").toInt(), 0, 1440);
   infoSecs = constrain((int)server.arg("isecs").toInt(), 3, 600);
   int cu = server.arg("colUp").toInt(), co = server.arg("colOther").toInt();
