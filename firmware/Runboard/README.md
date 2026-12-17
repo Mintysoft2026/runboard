@@ -19,7 +19,7 @@ The Run-DMD board isn't modified. Unplug its ribbon and power leads and keep it,
 | 3 × 74AHCT125 (DIP-14) + 3 × 14-pin IC sockets | These raise the ESP32's 3.3 V signals to 5 V for the panels. (74HCT245 also works but needs different wiring from the tables below) |
 | 1 × 16-pin (2×8) shrouded box header, 2.54 mm | Your existing ribbon plugs into this |
 | microSD card module (SPI, with 5 V regulator) | The common blue "Micro SD Card Adapter" module |
-| microSD card, 1 GB or more, formatted FAT32 | The animations take about 100 MB |
+| microSD card, 1 GB or more | Either a copy of the Run-DMD card, or a TurboDMD card (about 100 MB of animations) |
 | Stripboard, hook-up wire, 2-way screw terminal, DC socket (5.5/2.5 mm, centre positive) | |
 | Your existing 5 V power supply | Paul's is 5 V 10 A, centre positive: plenty. The Run-DMD manual gives its plug as 5.5/2.5 mm, so match the DC socket to that |
 
@@ -84,12 +84,20 @@ Connect box header pin 15 to GND (pins 1, 3, 5, 13 and 15 are joined to ground i
 
 All grounds must be joined. GPIO 2 and 12 are left unconnected. The display driver needs them, but they carry nothing useful.
 
-## 4. Prepare the microSD card
+## 4. The microSD card
 
-1. Unzip `runboard-sd-card-anim-B237.zip` (in the project's `runboard` folder) to the **root** of a FAT32 microSD card. You should end up with a folder called `anim` holding `names.txt` and 2,379 `.rda` files. (B237 is the newest image found: all of B134 plus Last Action Hero, Apollo 13 and Terminator 2. The older B134 set is in `runboard-sd-card-anim.zip`.)
-2. Put the card in the SD module.
+From v1.2.4 the board plays two kinds of card. It works out which one is in the slot when it starts:
 
-This was made from the Run-DMD B237 "custom" card image on archive.org. To convert a different card image, run `tools/rundmd_card.py` (see the notes at the top of that file).
+- **An original Run-DMD card, used as it is.** The firmware reads the Run-DMD's own layout directly and never writes to the card, so it still works in the old Run-DMD board. The Run-DMD uses a full-size SD card, so copy it onto a microSD first (below).
+- **A TurboDMD card**: a FAT32 microSD with a folder `anim` holding `names.txt` and one `.rda` file per animation. Write the ready-made image `turbodmd/sd-card/TurboDMD-anim-card-B237-512MB.zip` (2,379 animations, B237) to any microSD of 512 MB or more. Or unzip `runboard-sd-card-anim-B237.zip` to the root of a FAT32 microSD.
+
+**Copying a full-size Run-DMD card to a microSD** (Windows, free Win32 Disk Imager):
+1. Put the Run-DMD card in the PC's card reader. In Win32 Disk Imager, type a file name such as `C:\RunDMD-card.img`, pick the card's drive letter, and press **Read**. This only reads the card.
+2. Swap in a microSD that is **the same size or bigger** than the Run-DMD card (check the size printed on it). Pick the microSD's drive letter (check it carefully: everything on that drive is replaced) and press **Write**.
+3. Windows may say the microSD needs formatting. Press **Cancel**: the card is fine, Windows just can't read the Run-DMD layout.
+4. Put the microSD in the TurboDMD. The settings page shows "SD: Run-DMD card B237, 2379 animations" (or your card's version).
+
+**Restoring a corrupted TurboDMD card**: unzip `TurboDMD-anim-card-B237-512MB.zip`, then write the `.img` to the microSD with Win32 Disk Imager (**Write**), Rufus or balenaEtcher. The same Cancel note applies if Windows asks to format.
 
 ## 5. Install the firmware
 
@@ -122,6 +130,7 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
 - **1.2.1**: Diagnostics page: problems list, guided panel wire tests, event log, and a report you can download or email (with a board ID).
 - **1.2.2**: Live info, the scoreboard, timers and message letters follow the clock colour by default. On the Features page you can pick *Same as the clock*, *Mixed* or *Red only*, and tick or untick *Message letters in the clock colour*. Warnings (late trains, the last 10 seconds of a timer) stay red.
 - **1.2.3**: Brightness schedule on the Display page. Up to 6 periods, each with a start time, an end time, a brightness % and which days (every day, Mon-Fri or Sat-Sun). 0% switches the panels off, like the Run-DMD's dark time. Periods can cross midnight. Messages and Home Assistant wake a dark screen to 40% for a minute, and timers, games and tests stay visible. There's also a Home Assistant switch for the schedule.
+- **1.2.4**: Plays an original Run-DMD card directly (copied onto a microSD), read-only, as well as TurboDMD `anim` cards. The board detects which kind is in the slot at start-up. The Home page and Diagnostics show the card type and version, and Diagnostics warns if a card has no animations. The update address moves to `mintysoft2026.github.io/turbodmd` (boards on the old `/runboard/` address are switched automatically).
 
 ## The web pages (http://runboard.local)
 - **Home**: send a message, start or stop a timer, show live info now, play an animation, and run the test patterns.
@@ -151,7 +160,7 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
   - The full status and the last 40 events can be downloaded, copied, or sent by email with **Send report by email**. That opens the phone's email app addressed to support@mintysoft.com (`SUPPORT_EMAIL` in the code), with the subject "Runboard RB-xxxxxx vX.Y.Z" and the report in the body. The report contains no passwords or keys.
   - The board ID (RB- plus the last 6 digits of the ESP32's MAC address) is shown on the page.
 - **Updates**:
-  - **Check for updates** reads the update address. It starts on `https://mintysoft2026.github.io/runboard/latest.json` and you can change it.
+  - **Check for updates** reads the update address. It starts on `https://mintysoft2026.github.io/turbodmd/latest.json` and you can change it. (From v1.2.4, a board still set to the old `/runboard/` address is moved to the new one automatically.)
   - **Install** downloads the new version with a progress bar on the panel.
   - With *Install updates automatically* ticked (the default), a release installs by itself once its `auto_install_after` date has passed (30 days after release). It installs between 3 and 5 am, and never during a game, a timer or a held message. A release that is on hold never installs by itself.
   - **Switch back** boots the previous version, which is still in the other app slot, so nothing is downloaded. The board then won't auto-install the version you left.

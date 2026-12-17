@@ -43,6 +43,7 @@
 #include <Preferences.h>
 #include <SPI.h>
 #include <SD.h>
+#include "sd_diskio.h"   // raw block reads for original Run-DMD cards (no file system)
 #include <time.h>
 #include <vector>
 #include <ArduinoJson.h>
@@ -68,7 +69,8 @@ const char* WIFI_PASSWORD = "";
 const char* ADMIN_USER = "admin";
 const char* ADMIN_PASS = "runboard";
 // Where "Check for updates" looks (can be changed on the Updates page)
-#define DEFAULT_UPDATE_URL "https://mintysoft2026.github.io/runboard/latest.json"
+#define DEFAULT_UPDATE_URL "https://mintysoft2026.github.io/turbodmd/latest.json"
+#define OLD_UPDATE_URL "https://mintysoft2026.github.io/runboard/latest.json"   // dead since the repo was renamed (15 Dec 2026)
 // Where Diagnostics > "Send report by email" sends to
 #define SUPPORT_EMAIL "support@mintysoft.com"
 // The Local API key is NOT set here: type your own on the settings page
@@ -101,8 +103,14 @@ const char* ADMIN_PASS = "runboard";
 // 1.2 = scorekeeper, timers, live info, Home Assistant, Wi-Fi setup hotspot, web updates,
 // 1.2.1 = Diagnostics page (status, problems, event log, report, guided panel tests),
 // 1.2.2 = live info, scoreboard, timer and message letters follow the clock colour,
-// 1.2.3 = brightness schedule (time periods with brightness %, 0% = dark time).
-#define FW_VERSION "1.2.3"
+// 1.2.3 = brightness schedule (time periods with brightness %, 0% = dark time),
+// 1.2.4 = plays an original Run-DMD card directly (read-only), as well as TurboDMD /anim cards;
+//         update address moved to mintysoft2026.github.io/turbodmd (old /runboard/ one changed automatically).
+#define FW_VERSION "1.2.4"
+
+// microSD card kinds and one Run-DMD card directory entry (declared early for the Arduino prototypes)
+enum CardKind : uint8_t { KIND_NONE, KIND_TURBO, KIND_RUNDMD };
+struct RdEntry { uint16_t index; bool enabled; uint8_t frames, steps; uint32_t start; char name[44]; };
 
 const char* HOSTNAME = "runboard";        // runboard.local (rundmd.local is the old clock's time-sync add-on)
 const char* UK_TZ = "GMT0BST,M3.5.0/1,M10.5.0";
@@ -480,20 +488,108 @@ void drawClock() {
 }
 
 // ---------------- animations from microSD ----------------
-bool sdOk = false;
+// Two kinds of card work:
+//  - a TurboDMD card: FAT32 with /anim/names.txt and /anim/NNNN.rda (made by rundmd_card.py)
+//  - an original Run-DMD card, used as it is. It has no file system, so it is read block by block:
+//      sector 0      "DGD" header, image version at byte 0x1EF (e.g. "B134")
+//      sector 100+n  directory entry n: [0:2] index (big-endian), [2] enabled, [3] frames,
+//                    [4:8] start sector (big-endian), [8] playlist steps, [20:] name
+//      start sector  playlist (frame number 1-based, duration) pairs; frame k at start+1+4k (2048 bytes)
+// The Run-DMD card is only ever READ (no write call anywhere), so it still works in the old board.
+CardKind cardKind = KIND_NONE;
+bool sdOk = false;                    // a card with animations we can play (either kind)
 std::vector<uint16_t> enabledAnims;   // indexes allowed in the random rotation
 int animTotal = 0;
+uint8_t rawDrv = 0xFF;                // disk number while reading a Run-DMD card
+uint32_t rawSectors = 0;              // card size in 512-byte sectors
+String cardVersion;                   // Run-DMD card version, e.g. "B237|CUSTOM"
+const uint32_t RD_DIR = 100;          // first directory sector on a Run-DMD card
+const int RD_MAX_ANIMS = 8000;        // safety limit for the directory scan
+uint8_t secBuf[512];
 
 struct Player {
   bool active = false;
+  bool raw = false;                   // playing from a Run-DMD card
   File f;
+  uint32_t rawStart = 0;              // playlist sector (frames follow it)
   uint16_t frames = 0, steps = 0, step = 0;
   uint8_t list[512];
   unsigned long nextAt = 0;
   String name;
 } player;
 
+bool rawRead(uint32_t sector, uint8_t* buf) {
+  if (rawDrv == 0xFF || (rawSectors && sector >= rawSectors)) return false;
+  return sd_read_raw(rawDrv, buf, sector);
+}
+
+// Read directory entry at position pos. False at the end of the directory or on a read error.
+bool rdEntry(uint32_t pos, RdEntry& e) {
+  if (!rawRead(RD_DIR + pos, secBuf)) return false;
+  bool any = false;
+  for (int i = 0; i < 64; i++) if (secBuf[i]) { any = true; break; }
+  if (!any) return false;
+  e.index = (secBuf[0] << 8) | secBuf[1];
+  e.enabled = secBuf[2] != 0;
+  e.frames = secBuf[3];
+  e.start = ((uint32_t)secBuf[4] << 24) | ((uint32_t)secBuf[5] << 16) | ((uint32_t)secBuf[6] << 8) | secBuf[7];
+  e.steps = secBuf[8];
+  int n = 0;
+  while (n < 43 && secBuf[20 + n] >= 32 && secBuf[20 + n] < 127) { e.name[n] = secBuf[20 + n]; n++; }
+  e.name[n] = 0;
+  return true;
+}
+
+// Does the entry point at real animation data inside the card?
+bool rdValid(const RdEntry& e, uint32_t pos) {
+  return e.index > 0 && e.frames > 0 && e.steps > 0 && e.start > RD_DIR + pos &&
+         (!rawSectors || e.start + 1 + (uint32_t)e.frames * 4 <= rawSectors);
+}
+
+// Is the card in the slot an original Run-DMD card? Called after SD.begin() failed
+// (a Run-DMD card has no file system, so SD.begin() can't mount it).
+bool openRunDmdCard() {
+  rawDrv = sdcard_init(PIN_SD_CS, &SPI, 20000000);
+  if (rawDrv == 0xFF) return false;
+  rawSectors = sdcard_num_sectors(rawDrv);
+  if (sd_read_raw(rawDrv, secBuf, 0) && memcmp(secBuf, "DGD", 3) == 0) {
+    char v[17]; int n = 0;
+    while (n < 16 && secBuf[0x1EF + n] >= 32 && secBuf[0x1EF + n] < 127) { v[n] = secBuf[0x1EF + n]; n++; }
+    while (n > 0 && (v[n - 1] == '|' || v[n - 1] == ' ')) n--;   // "B237|CUSTOM|" -> "B237|CUSTOM"
+    v[n] = 0; cardVersion = v;
+    return true;
+  }
+  sdcard_uninit(rawDrv); rawDrv = 0xFF; rawSectors = 0;
+  return false;
+}
+
+void loadRunDmdIndex() {
+  enabledAnims.clear(); animTotal = 0;
+  uint32_t firstData = 0xFFFFFFFF;    // the directory ends before the first animation's data
+  RdEntry e;
+  for (uint32_t pos = 0; pos < RD_MAX_ANIMS && RD_DIR + pos < firstData; pos++) {
+    if (!rdEntry(pos, e)) break;
+    if ((pos & 255) == 255) delay(1);
+    if (!rdValid(e, pos)) continue;
+    animTotal++;
+    if (e.start < firstData) firstData = e.start;
+    if (e.enabled) enabledAnims.push_back(e.index);
+  }
+}
+
+// Find the directory entry for an animation index (normally at position index-1)
+bool rdFind(int index, RdEntry& e) {
+  if (index < 1) return false;
+  if (rdEntry(index - 1, e) && e.index == index && rdValid(e, index - 1)) return true;
+  for (uint32_t pos = 0; pos < RD_MAX_ANIMS; pos++) {
+    if (!rdEntry(pos, e)) return false;
+    if (e.index == index) return rdValid(e, pos);
+  }
+  return false;
+}
+
 void loadAnimIndex() {
+  if (cardKind == KIND_RUNDMD) { loadRunDmdIndex(); return; }
   enabledAnims.clear(); animTotal = 0;
   File n = SD.open("/anim/names.txt");
   if (!n) return;
@@ -508,10 +604,22 @@ void loadAnimIndex() {
 }
 
 int findAnimByName(const String& want) {
-  File n = SD.open("/anim/names.txt");
-  if (!n) return -1;
   String w = want; w.trim(); w.toUpperCase();
   int found = -1;
+  if (cardKind == KIND_RUNDMD) {
+    RdEntry e;
+    for (uint32_t pos = 0; pos < RD_MAX_ANIMS; pos++) {
+      if (!rdEntry(pos, e)) break;
+      if ((pos & 255) == 255) delay(1);
+      if (!rdValid(e, pos)) continue;
+      String nm = e.name; nm.toUpperCase();
+      if (nm == w) return e.index;
+      if (found < 0 && nm.startsWith(w)) found = e.index;   // first prefix match as fallback
+    }
+    return found;
+  }
+  File n = SD.open("/anim/names.txt");
+  if (!n) return -1;
   while (n.available()) {
     String l = n.readStringUntil('\n'); l.trim();
     int c1 = l.indexOf(','), c2 = l.indexOf(',', c1 + 1);
@@ -524,11 +632,20 @@ int findAnimByName(const String& want) {
   return found;
 }
 
-void stopAnimation() { if (player.f) player.f.close(); player.active = false; }
+void stopAnimation() { if (player.f) player.f.close(); player.active = false; player.raw = false; }
 
 bool startAnimation(int index) {
   if (!sdOk) return false;
   stopAnimation();
+  if (cardKind == KIND_RUNDMD) {
+    RdEntry e;
+    if (!rdFind(index, e) || !rawRead(e.start, player.list)) return false;
+    player.raw = true; player.rawStart = e.start;
+    player.frames = e.frames; player.steps = e.steps;   // at most 255 steps = 510 bytes, fits the sector read
+    player.step = 0; player.nextAt = millis(); player.active = true;
+    player.name = e.name;
+    return true;
+  }
   char path[24]; snprintf(path, sizeof(path), "/anim/%04d.rda", index);
   File f = SD.open(path);
   if (!f) return false;
@@ -542,6 +659,12 @@ bool startAnimation(int index) {
   return true;
 }
 
+String cardText() {
+  if (cardKind == KIND_RUNDMD) return "Run-DMD card" + (cardVersion.length() ? " " + cardVersion : String(""));
+  if (cardKind == KIND_TURBO) return "TurboDMD card";
+  return "not found";
+}
+
 uint8_t frameBuf[2048];
 void showCurrent();
 
@@ -549,7 +672,14 @@ void serviceAnimation() {
   if (!player.active || (long)(millis() - player.nextAt) < 0) return;
   if (player.step >= player.steps) { stopAnimation(); showCurrent(); return; }
   uint8_t fno = player.list[player.step * 2], dur = player.list[player.step * 2 + 1];
-  if (fno >= 1 && fno <= player.frames) {
+  if (fno >= 1 && fno <= player.frames && player.raw) {
+    uint32_t sec = player.rawStart + 1 + (uint32_t)(fno - 1) * 4;
+    for (int k = 0; k < 4; k++)
+      if (!rawRead(sec + k, frameBuf + 512 * k)) { stopAnimation(); showCurrent(); return; }
+    uint8_t* buf = canvas.getBuffer();
+    for (int i = 0; i < 2048; i++) { buf[2 * i] = frameBuf[i] >> 4; buf[2 * i + 1] = frameBuf[i] & 15; }
+    present(false);
+  } else if (fno >= 1 && fno <= player.frames) {
     // file layout: 8-byte header, 2*steps playlist bytes, then frames of 2048 bytes
     uint32_t hdrSteps = player.f.size() - (uint32_t)player.frames * 2048 - 8;   // real playlist length in bytes
     player.f.seek(8 + hdrSteps + (uint32_t)(fno - 1) * 2048);
@@ -674,6 +804,7 @@ void loadFeatures() {
   mqUser       = prefs.getString("mqUser", "");
   mqPass       = prefs.getString("mqPass", "");
   updateUrl    = prefs.getString("updUrl", DEFAULT_UPDATE_URL);
+  if (updateUrl == OLD_UPDATE_URL) updateUrl = DEFAULT_UPDATE_URL;   // move boards off the old address
   updateVerify = prefs.getBool("updVerify", true);
   autoUpdate   = prefs.getBool("autoUpd", true);
   adminPass    = prefs.getString("apass", ADMIN_PASS);
@@ -1931,7 +2062,7 @@ void handleHome() {
   h += "<title>Runboard</title><h2>Runboard <small>v" FW_VERSION "</small></h2>" + nav();
   time_t now = time(nullptr); char ts[32]; struct tm t; localtime_r(&now, &t); strftime(ts, sizeof(ts), "%a %d %b %H:%M", &t);
   h += "<p>Time: " + String(timeValid() ? ts : "not set yet") + " &middot; IP " + WiFi.localIP().toString() +
-       " &middot; SD: " + (sdOk ? String(animTotal) + " animations" : String("not found")) + "<br>Showing: <b>" + esc(showingText()) + "</b></p>";
+       " &middot; SD: " + (sdOk ? cardText() + ", " + String(animTotal) + " animations" : String("not found")) + "<br>Showing: <b>" + esc(showingText()) + "</b></p>";
   if (updAvail) h += "<p class=ok>Version " + esc(updLatest) + " is available. <a href=/updates>Update now</a></p>";
   h += "<p>Last message:</p><pre>";
   for (int r = 0; r < ROWS; r++) { String line; for (int c = 0; c < COLS; c++) line += codeToText(board[r][c]); h += esc(line) + "\n"; }
@@ -2401,7 +2532,7 @@ String diagReport() {
   r += "Wi-Fi: " + (wifiUp() ? WiFi.SSID() + ", signal " + String(WiFi.RSSI()) + " dBm (" + wifiQuality(WiFi.RSSI()) + "), IP " + WiFi.localIP().toString() : String("NOT CONNECTED")) + "\n";
   r += "Setup hotspot: " + String(apMode ? "OPEN (Runboard-Setup)" : "off") + "\n";
   r += "Memory: " + String(ESP.getFreeHeap() / 1024) + " KB free, lowest " + String(ESP.getMinFreeHeap() / 1024) + " KB, biggest block " + String(ESP.getMaxAllocHeap() / 1024) + " KB\n";
-  r += "SD card: " + (sdOk ? String("found, ") + String(animTotal) + " animations (" + String((int)enabledAnims.size()) + " in rotation)" : String("NOT FOUND (check the card and the SD module wires)")) + "\n";
+  r += "SD card: " + (sdOk ? cardText() + ", " + String(animTotal) + " animations (" + String((int)enabledAnims.size()) + " in rotation)" : String("NOT FOUND (check the card and the SD module wires)")) + "\n";
   r += "Showing: " + showingText() + "\n";
   r += "Panel: " + String(clkMHz) + " MHz, clock phase " + (clkPhase ? "ticked" : "unticked") + ", latch blanking " + String(latBlank) +
        ", brightness " + String(brightness) + ", colour " + COLOUR_NAMES[constrain(colourMode, 0, 2)] + " (red " + String(redGain) + "% green " + String(greenGain) + "%)" +
@@ -2426,6 +2557,8 @@ std::vector<String> diagProblems() {
   else if (WiFi.RSSI() < -80) p.push_back("The Wi-Fi signal is very weak (" + String(WiFi.RSSI()) + " dBm). Move the board or the router closer.");
   if (!timeValid()) p.push_back("The clock hasn't got the time from the internet yet. It needs Wi-Fi with internet access.");
   if (!sdOk) p.push_back("No microSD card found, so there are no animations. Check the card is in, and the SD module wires (SCK 18, MISO 19, MOSI 23, CS 13).");
+  else if (animTotal == 0) p.push_back(cardKind == KIND_TURBO ? String("The microSD card has no animations. A TurboDMD card needs the /anim folder (names.txt and the .rda files), or use your original Run-DMD card as it is.")
+                                                              : String("The Run-DMD card was found but no animations could be read from it."));
   esp_reset_reason_t rr = esp_reset_reason();
   if (rr == ESP_RST_BROWNOUT) p.push_back("The last restart was a power dip. Use a 5 V supply of at least 4 A and thick wires to the panels.");
   if (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) p.push_back("The last restart was a crash. Download the report below and send it to the firmware author.");
@@ -2739,9 +2872,11 @@ void setup() {
   drawClock();
 
   SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-  sdOk = SD.begin(PIN_SD_CS, SPI, 20000000);
+  if (SD.begin(PIN_SD_CS, SPI, 20000000)) cardKind = KIND_TURBO;      // FAT card (never formatted by us)
+  else if (openRunDmdCard()) cardKind = KIND_RUNDMD;                 // original Run-DMD card, read-only
+  sdOk = cardKind != KIND_NONE;
   if (sdOk) loadAnimIndex();
-  Serial.printf("SD %s, %d animations\n", sdOk ? "ok" : "not found", animTotal);
+  Serial.printf("SD %s, %d animations\n", cardText().c_str(), animTotal);
 
   pinMode(0, INPUT_PULLUP);   // BOOT button: hold 5 s to forget the Wi-Fi
   WiFi.mode(WIFI_STA);
