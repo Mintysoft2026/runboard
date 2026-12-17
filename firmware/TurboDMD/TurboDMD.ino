@@ -2444,7 +2444,10 @@ bool sessionOk() {
 bool adminOk() {
   if (sessionOk()) return true;
   if (server.authenticate(ADMIN_USER, adminPass.c_str())) return true;
-  redirectTo("/login");
+  // A person opening a page goes to the sign-in page. A form sent after the pass ran out, or a
+  // program without the password, gets a plain "not signed in" answer (never the browser's pop-up box).
+  if (server.method() == HTTP_GET) redirectTo("/login");
+  else server.send(401, "text/html", pageHead("Sign in first", "", false) + "<p>You are not signed in. <a href=/login>Sign in</a></p>" + pageFoot(false));
   return false;
 }
 void sendLogin(const String& msg) {

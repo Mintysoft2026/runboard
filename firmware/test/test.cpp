@@ -357,7 +357,7 @@ void familytests() {
   // --- signing in: own page, wrong password said plainly, "keep me signed in", sign out ---
   { server.authOk = false; adminPass = "open sesame"; forgetSessions(); loginFails = 0; loginLockUntil = 0;
     for (auto p : PAGES) { server.headers.clear(); server.page("GET", p); CHECK(server.lastCode == 303 && server.sent["Location"] == "/login"); }
-    for (auto p : {"/text", "/mode", "/timer", "/play", "/system", "/display", "/features", "/wifi", "/updates", "/diag", "/test", "/colourtest", "/logotest", "/infonow"}) { server.page("POST", p, {{"a","restart"}}); CHECK(server.lastCode == 303 && server.sent["Location"] == "/login" && !restartPending); }
+    for (auto p : {"/text", "/mode", "/timer", "/play", "/system", "/display", "/features", "/wifi", "/updates", "/diag", "/test", "/colourtest", "/logotest", "/infonow"}) { server.page("POST", p, {{"a","restart"}}); CHECK(server.lastCode == 401 && !restartPending); }
     server.page("GET", "/diag.txt"); CHECK(server.lastCode == 303);
     server.page("GET", "/family.css"); CHECK(server.lastCode == 200); server.page("GET", "/logo.png"); CHECK(server.lastCode == 200);
     server.page("GET", "/login"); CHECK(server.lastCode == 200 && has(server.lastBody, "Keep me signed in") && has(server.lastBody, ">Show</button>") && has(server.lastBody, "autocomplete=current-password") && !has(server.lastBody, "<nav>"));
@@ -370,6 +370,7 @@ void familytests() {
     server.headers["Cookie"] = "xtd=" + tok; server.page("GET", "/"); CHECK(server.lastCode == 303);   // not our cookie
     server.headers["Cookie"] = "td=00000000000000000000000000000000"; server.page("GET", "/"); CHECK(server.lastCode == 303);
     server.headers["Cookie"] = "td="; server.page("GET", "/"); CHECK(server.lastCode == 303);
+    server.page("POST", "/system", {{"a","pause"}}); CHECK(server.lastCode == 401 && !displayPaused && has(server.lastBody, "not signed in"));
     // remembered across a restart (stored), up to 5 devices
     CHECK(has(prefPut()["sess"], tok.c_str())); prefStrOverride()["sess"] = prefPut()["sess"]; for (auto& x : sessions) x = ""; loadSessions(); prefStrOverride().erase("sess");
     server.headers["Cookie"] = "td=" + tok; server.page("GET", "/wifi"); CHECK(server.lastCode == 200);

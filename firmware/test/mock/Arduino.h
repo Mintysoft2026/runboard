@@ -100,7 +100,8 @@ struct WebServer {
   void send(int c, const char*, const String& b) { lastCode = c; lastBody = b.s; }
   void send(int c) { lastCode = c; lastBody = ""; }
   // one page request, as a browser makes it: clears the last reply first
-  void page(const char* method, const char* path, std::map<std::string, std::string> a = {}) { args = a; sent.clear(); lastCode = 0; lastBody = ""; auto it = routes.find(std::string(method) + " " + path); if (it != routes.end()) it->second(); else nf(); }
+  HTTPMethod curMethod = HTTP_GET; HTTPMethod method() { return curMethod; }
+  void page(const char* method, const char* path, std::map<std::string, std::string> a = {}) { curMethod = std::string(method) == "GET" ? HTTP_GET : HTTP_POST; args = a; sent.clear(); lastCode = 0; lastBody = ""; auto it = routes.find(std::string(method) + " " + path); if (it != routes.end()) it->second(); else nf(); }
   String arg(const char* n) { return String(args[n]); }
   bool hasArg(const char* n) { return args.count(n); }
   String header(const char* n) { return String(headers[n]); }
