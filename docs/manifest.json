@@ -1,15 +1,15 @@
 {
-  "name": "Runboard",
+  "name": "TurboDMD",
   "version": "0.0",
   "new_install_prompt_erase": true,
   "builds": [
     {
       "chipFamily": "ESP32",
       "parts": [
-        { "path": "firmware/runboard-bootloader.bin", "offset": 4096 },
-        { "path": "firmware/runboard-partitions.bin", "offset": 32768 },
-        { "path": "firmware/runboard-boot_app0.bin", "offset": 57344 },
-        { "path": "firmware/runboard-ota.bin", "offset": 65536 }
+        { "path": "firmware/turbodmd-bootloader.bin", "offset": 4096 },
+        { "path": "firmware/turbodmd-partitions.bin", "offset": 32768 },
+        { "path": "firmware/turbodmd-boot_app0.bin", "offset": 57344 },
+        { "path": "firmware/turbodmd-ota.bin", "offset": 65536 }
       ]
     }
   ]

@@ -1,0 +1,582 @@
+#define ARDUINOJSON_ENABLE_ARDUINO_STRING 1
+#define ARDUINOJSON_ENABLE_STD_STRING 0
+#define ARDUINOJSON_ENABLE_ARDUINO_STREAM 1
+#define ARDUINOJSON_ENABLE_ARDUINO_PRINT 0
+#include "Arduino.h"
+unsigned long g_millis = 1000; SerialT Serial; WiFiT WiFi; MDNST MDNS; SPIT SPI; SDT SD;
+#include "TurboDMD.ino"
+#include <cassert>
+#include <iostream>
+int fails = 0;
+const char* g_rawImgPath = nullptr; int g_rawReads = 0; int g_rawWrites = 0;
+#define CHECK(c) do { if (!(c)) { fails++; std::cout << "FAIL line " << __LINE__ << ": " #c "  [" << api.lastCode << " " << api.lastBody << "]\n"; } } while (0)
+void req(const char* m, const char* p, std::string body, std::string key = "k1") { api.request(m, p, body, key); }
+std::string row(std::vector<int> v) { std::string s = "["; for (size_t i = 0; i < v.size(); i++) { if (i) s += ","; s += std::to_string(v[i]); } return s + "]"; }
+std::string boardStr(int base) { std::string s = "["; for (int r = 0; r < 3; r++) { std::vector<int> v; for (int c = 0; c < 15; c++) v.push_back((base + r * 15 + c) % 72); if (r) s += ","; s += row(v); } return s + "]"; }
+void dump(const char* fn) { FILE* f = fopen(fn, "w"); for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) fprintf(f, "%d %d\n", dma->R[y][x], dma->G[y][x]); fclose(f); }
+void tick(int ms) { for (int i = 0; i < ms; i += 10) { g_millis += 10; loop(); } }
+// ---------------- v1.2 tests ----------------
+int litPixels();
+void familytests();
+int litPixels() { int n = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) if (dma->R[y][x] || dma->G[y][x]) n++; return n; }
+void v12tests() {
+  invertData = false; swapPanels = false; exitNote(); tick(100);
+  // helpers
+  CHECK(parseDuration("5") == 300); CHECK(parseDuration("4:30") == 270); CHECK(parseDuration("1:00:00") == 3600); CHECK(parseDuration("abc") == 0); CHECK(parseDuration("") == 0);
+  CHECK(cmpVersion("1.2", "1.1") > 0); CHECK(cmpVersion("1.10", "1.9") > 0); CHECK(cmpVersion("1.2", "1.2") == 0); CHECK(cmpVersion("1.2", "1.2.3") < 0);
+  // the scorekeeper was removed in 2.0.0: no page, no switch, nothing in Home Assistant
+  CHECK(!server.routes.count("GET /score") && !server.routes.count("POST /score/do") && !server.routes.count("GET /score/state"));
+  // timer
+  featTimer = true;
+  server.args = {{"a","start"},{"d","1"},{"l","pizza"},{"js","1"}}; server.routes["POST /timer"](); CHECK(timer.running && timer.label == "PIZZA" && server.lastBody == "ok");
+  tick(200); CHECK(showingText() == "timer");
+  tick(30000); CHECK(timer.running && timerLeftMs() <= 30000 && timerLeftMs() > 29000);
+  pauseTimer(); tick(5000); CHECK(timerLeftMs() > 29000); pauseTimer();
+  tick(31000); CHECK(!timer.running && timerAlarmOn() && showingText() == "timer alarm");
+  tick(31000); CHECK(!timerAlarmOn() && showingText() != "timer alarm");
+  // weather
+  featWeather = true;
+  g_web["https://api.open-meteo.com/v1/forecast?latitude=51.51&longitude=-0.13&current=temperature_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Europe%2FLondon&forecast_days=1&wind_speed_unit=mph"] =
+    {200, "{\"current\":{\"temperature_2m\":7.6,\"weather_code\":61,\"wind_speed_10m\":12.4},\"daily\":{\"temperature_2m_max\":[9.1],\"temperature_2m_min\":[3.2],\"precipitation_probability_max\":[80]}}"};
+  fetchWeather(); CHECK(wx.ok && (int)lroundf(wx.temp) == 8 && wx.code == 61 && wx.rain == 80 && errWx.startsWith("ok"));
+  // news (RSS with CDATA and entities)
+  featNews = true;
+  g_web[newsUrl.s] = {200, "<?xml version=\"1.0\"?><rss><channel><title>BBC News</title><item><title><![CDATA[Storm \xE2\x80\x98" "Darragh\xE2\x80\x99" " hits UK]]></title><link>x</link></item>"
+                             "<item><title>Fish &amp; chips price up</title></item><item><title><![CDATA[Third <b>one</b>]]></title></item></channel></rss>"};
+  fetchNews(); CHECK(headlines.size() == 3); if (headlines.size() == 3) { std::cout << "news0: " << headlines[0].s << "\n"; CHECK(headlines[0] == "STORM 'DARRAGH' HITS UK"); CHECK(headlines[1] == "FISH & CHIPS PRICE UP"); CHECK(headlines[2] == "THIRD <B>ONE</B>"); }
+  // football
+  featFootball = true; fbKey = "k"; fbTeam = "57";
+  g_web["https://api.football-data.org/v4/teams/57/matches"] = {200, "{\"matches\":["
+    "{\"utcDate\":\"2026-12-06T15:00:00Z\",\"status\":\"FINISHED\",\"homeTeam\":{\"tla\":\"ARS\"},\"awayTeam\":{\"tla\":\"CHE\"},\"score\":{\"fullTime\":{\"home\":2,\"away\":1}}},"
+    "{\"utcDate\":\"2026-12-13T17:30:00Z\",\"status\":\"FINISHED\",\"homeTeam\":{\"tla\":\"LIV\"},\"awayTeam\":{\"tla\":\"ARS\"},\"score\":{\"fullTime\":{\"home\":0,\"away\":0}}},"
+    "{\"utcDate\":\"2026-12-20T15:00:00Z\",\"status\":\"TIMED\",\"homeTeam\":{\"tla\":\"ARS\"},\"awayTeam\":{\"shortName\":\"Spurs\"},\"score\":{\"fullTime\":{\"home\":null,\"away\":null}}},"
+    "{\"utcDate\":\"2026-12-27T15:00:00Z\",\"status\":\"SCHEDULED\",\"homeTeam\":{\"tla\":\"MUN\"},\"awayTeam\":{\"tla\":\"ARS\"},\"score\":{\"fullTime\":{\"home\":null,\"away\":null}}}]}"};
+  fetchFootball(); CHECK(footy.ok && footy.last == "LIV 0-0 ARS" && footy.next == "ARS V SPURS" && footy.nextWhen == "SUN 20 DEC 15:00" && g_lastHeaders["X-Auth-Token"] == "k");
+  std::cout << "football: " << footy.lastWhen.s << " / " << footy.nextWhen.s << "\n";
+  // trains
+  featTrains = true; trKey = "t"; trFrom = "kgx";
+  g_web[(trBase + "/GetDepartureBoard/KGX?numRows=3").s] = {200, "{\"locationName\":\"London Kings Cross\",\"trainServices\":["
+    "{\"std\":\"14:32\",\"etd\":\"On time\",\"platform\":\"5\",\"destination\":[{\"locationName\":\"Edinburgh\"}]},"
+    "{\"std\":\"14:40\",\"etd\":\"14:52\",\"destination\":[{\"locationName\":\"Leeds\"}]},"
+    "{\"std\":\"14:45\",\"etd\":\"Cancelled\",\"destination\":[{\"locationName\":\"Cambridge North\"}]}]}"};
+  fetchTrains(); CHECK(trainsOk && trains.size() == 3 && trainStation == "LONDON KINGS CROSS" && trains[0].plat == "5" && trains[1].etd == "14:52" && trains[2].dest == "CAMBRIDGE NORTH" && g_lastHeaders["x-apikey"] == "t");
+  // countdown
+  featCountdown = true;
+  { time_t n = time(nullptr) + 3 * 86400; struct tm t; localtime_r(&n, &t); char b[12]; strftime(b, sizeof(b), "%Y-%m-%d", &t); cdDate = b; }
+  CHECK(countdownDays() == 3); cdDate = "2001-01-01"; CHECK(countdownDays() == -1); cdDate = "2099-12-25"; CHECK(countdownDays() > 0);
+  // rotation: every page once via "show now", each on screen
+  infoSecs = 5;
+  showInfoNow(); CHECK(infoPage == IP_WEATHER); tick(200); CHECK(litPixels() > 20);
+  tick(5100); CHECK(infoPage == IP_NEWS);
+  for (int i = 0; i < 200 && infoPage == IP_NEWS; i++) tick(1000);
+  CHECK(infoPage == IP_FOOT); tick(5100); CHECK(infoPage == IP_TRAINS); tick(200); CHECK(litPixels() > 20);
+  tick(5100); CHECK(infoPage == IP_COUNTDOWN); tick(5100); CHECK(infoPage == -1 && showingText() == "clock");
+  // automatic rotation on the clock
+  infoEveryMin = 1; lastInfoEnd = millis(); tick(61000); CHECK(infoPage >= 0);
+  infoEveryMin = 0; endInfo(); tick(1000);
+  // Home Assistant
+  featMqtt = true; mqttRetryAt = 0; tick(100);
+  CHECK(mqtt.connected() && mqtt.pub.count("homeassistant/text/runboard_a3a4a5/message/config") && mqtt.pub["runboard/a3a4a5/status"] == "online");
+  CHECK(mqtt.pub["runboard/a3a4a5/state"].find("\"f_weather\":\"ON\"") != std::string::npos);
+  mqtt.inject("runboard/a3a4a5/message/set", "HELLO FROM HA"); CHECK(noteMode && boardText() == "HELLO FROM HA");
+  mqtt.inject("runboard/a3a4a5/brightness/set", "77"); CHECK(brightness == 77);
+  mqtt.inject("runboard/a3a4a5/colour/set", "Fire"); CHECK(colourMode == 1);
+  mqtt.inject("runboard/a3a4a5/feature/news/set", "OFF"); CHECK(!featNews);
+  mqtt.inject("runboard/a3a4a5/feature/animations/set", "OFF"); CHECK(animEveryMin == 0);
+  mqtt.inject("runboard/a3a4a5/feature/animations/set", "ON"); CHECK(animEveryMin > 0);
+  mqtt.inject("runboard/a3a4a5/display/set", "Clock"); CHECK(!noteMode);
+  mqtt.inject("runboard/a3a4a5/timer/set", "2:00"); CHECK(timer.running && timerLeftMs() > 119000);
+  mqtt.inject("runboard/a3a4a5/timer/set", "stop"); CHECK(!timer.running);
+  tick(100); CHECK(mqtt.pub["runboard/a3a4a5/state"].find("\"f_news\":\"OFF\"") != std::string::npos);
+  // Improv: device info request
+  { std::string pkt = "IMPROV"; pkt += (char)1; pkt += (char)0x03; pkt += (char)2; pkt += (char)0x03; pkt += (char)0;
+    uint8_t sum = 0; for (char c : pkt) sum += (uint8_t)c; pkt += (char)sum;
+    Serial.out.clear(); Serial.in = pkt; serviceImprov();
+    CHECK(Serial.out.rfind("IMPROV", 0) == 0 && (uint8_t)Serial.out[7] == 0x04 && Serial.out.find("TurboDMD") != std::string::npos && Serial.out.find("2.0.0") != std::string::npos && Serial.out.find("Runboard") == std::string::npos); }
+  // updates
+  g_web[updateUrl.s] = {200, "{\"version\":\"2.1\",\"notes\":\"New stuff\",\"bin\":\"https://example.org/r.bin\",\"md5\":\"\"}"};
+  CHECK(checkForUpdate() && updAvail && updLatest == "2.1");
+  g_web["https://example.org/r.bin"] = {200, "BINARY"};
+  CHECK(installUpdate() && Update.got == "BINARY");
+  testActive = false;
+  // automatic install: only once auto_install_after has passed, only 3-5 am, never when null
+  { time_t n = time(nullptr); struct tm t; gmtime_r(&n, &t); char today[12]; strftime(today, sizeof(today), "%Y-%m-%d", &t);
+    g_web[updateUrl.s] = {200, std::string("{\"version\":\"2.1\",\"bin\":\"https://example.org/r.bin\",\"auto_install_after\":\"") + today + "\"}"};
+    checkForUpdate(); CHECK(autoInstallInDays() == 0);
+    struct tm l; localtime_r(&n, &l); bool night = l.tm_hour >= 3 && l.tm_hour < 5; CHECK(autoUpdateDue() == night);
+    g_web[updateUrl.s] = {200, "{\"version\":\"2.1\",\"bin\":\"https://example.org/r.bin\",\"auto_install_after\":null}"};
+    checkForUpdate(); CHECK(updAvail && autoInstallInDays() == 9999 && !autoUpdateDue());
+    g_web[updateUrl.s] = {200, "{\"version\":\"2.1\",\"bin\":\"https://example.org/r.bin\",\"auto_install_after\":\"2099-01-01\"}"};
+    checkForUpdate(); CHECK(autoInstallInDays() > 1000 && !autoUpdateDue()); }
+  g_web[updateUrl.s] = {200, "{\"version\":\"2.0.0\",\"bin\":\"x\"}"}; CHECK(checkForUpdate() && !updAvail);
+  g_web[updateUrl.s] = {404, ""}; CHECK(!checkForUpdate() && updErr.length());
+  // rollback
+  CHECK(!otaPending && canSwitchBack());
+  server.args = {}; server.routes["GET /updates"](); CHECK(server.lastBody.find("Switch back") != std::string::npos);
+  restartPending = false; server.args = {{"a","rollback"}}; server.routes["POST /updates"](); CHECK(Update.rolled == 1 && restartPending && skipVer == "2.0.0");
+  restartPending = false; setSkipVer("");
+  g_web[updateUrl.s] = {200, "{\"version\":\"2.1\",\"bin\":\"https://example.org/r.bin\",\"previous\":[{\"version\":\"1.1\",\"bin\":\"https://example.org/old.bin\"},{\"version\":\"2.0.0\",\"bin\":\"x\"}]}"};
+  CHECK(checkForUpdate() && previousReleases.size() == 1 && previousReleases[0].version == "1.1");
+  g_web["https://example.org/old.bin"] = {200, "OLD"};
+  server.args = {{"a","older"},{"ver","1.1"}}; server.routes["POST /updates"](); CHECK(installPending && skipVer == "2.1");
+  tick(1000); CHECK(Update.got == "OLD"); testActive = false; setSkipVer("");
+  // a version on trial is confirmed after a minute with Wi-Fi, or rolled back after 5 min without
+  otaPending = true; serviceOtaConfirm(); CHECK(otaPending || millis() > 60000);
+  g_millis += 61000; serviceOtaConfirm(); CHECK(!otaPending && g_otaMarked == 1);
+  otaPending = true; WiFi.connected = false; g_millis += 300000; serviceOtaConfirm(); CHECK(g_otaRolledBack == 1); WiFi.connected = true; otaPending = false;
+  // Wi-Fi setup hotspot
+  WiFi.connected = false; staLostAt = 0; tick(1000); CHECK(!apMode); g_millis += 181000; loop(); CHECK(apMode && WiFi.apOn);
+  server.args = {}; server.routes["GET /setup"](); CHECK(server.lastBody.find("HomeNet") != std::string::npos);
+  wifiSsid = "Old";
+  server.args = {{"ssid","HomeNet"},{"pass","secret"},{"cur","wrong"}}; server.routes["POST /setup"](); CHECK(wifiSsid == "Old");
+  server.args = {{"ssid","HomeNet"},{"pass","secret"},{"cur","turbodmd"},{"apass","newpass"}}; server.routes["POST /setup"]();
+  CHECK(wifiSsid == "HomeNet" && wifiPass == "secret" && adminPass == "newpass");
+  WiFi.connected = true; restartPending = false; tick(61000); CHECK(!apMode);
+  // BOOT held 5 s -> forget Wi-Fi + restart
+  { int r0 = ESP.restarts; g_pin0 = LOW; tick(5200); g_pin0 = HIGH; CHECK(ESP.restarts > r0 && wifiSsid == ""); }
+  // features page renders and saves
+  server.args = {}; server.routes["GET /features"](); CHECK(server.lastBody.find("Home Assistant") != std::string::npos);
+  server.args = {{"ievery","3"},{"isecs","8"},{"colUp","5"},{"cdName","Birthday"}}; server.routes["POST /features"]();
+  CHECK(!featTimer && !featWeather && infoEveryMin == 3 && colUp == P_GREEN && cdName == "BIRTHDAY");
+  server.args = {}; server.routes["GET /updates"](); CHECK(server.lastBody.find("version <b>2.0.0</b>") != std::string::npos);
+  server.args = {}; server.routes["GET /wifi"](); CHECK(server.lastBody.find("BOOT") != std::string::npos);
+  // colours follow the clock: green clock -> green info screens and message letters
+  { colourMode = 0; redGain = 0; greenGain = 100; infoColours = 0; noteFollow = true; featWeather = true; wx.ok = true;
+    infoPage = IP_WEATHER; drawInfo();
+    int red = 0, green = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) { if (dma->R[y][x]) red++; if (dma->G[y][x]) green++; }
+    CHECK(green > 50 && red == 0);
+    infoColours = 1; drawInfo(); red = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) if (dma->R[y][x]) red++; CHECK(red > 0);
+    infoColours = 2; drawInfo(); green = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) if (dma->G[y][x]) green++; CHECK(green == 0);
+    infoColours = 0; endInfo();
+    uint8_t r = 9, g = 9; clockColour(true, r, g); CHECK(r == 0 && g == 255);
+    r = 0; g = 0; infoColour(P_RED, r = 255, g = 0); CHECK(r == 255 && g == 0);
+    req("POST", "/local-api/text", "HI");
+    red = 0; green = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) { if (dma->R[y][x]) red++; if (dma->G[y][x]) green++; }
+    CHECK(green > 10 && red == 0);
+    noteFollow = false; drawNote(); red = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) if (dma->R[y][x]) red++; CHECK(red > 10);
+    noteFollow = true; exitNote(); redGain = 100; greenGain = 0; }
+  // brightness schedule
+  { int idx;
+    schedFromString(SCHED_EXAMPLE);
+    CHECK(schedulePercent(9 * 60, 2, idx) == 100 && schedulePercent(15 * 60, 2, idx) == 50 && schedulePercent(23 * 60, 2, idx) == 30 && schedulePercent(3 * 60, 2, idx) == 0);
+    CHECK(schedulePercent(17 * 60, 2, idx) == 100 && schedulePercent(8 * 60, 2, idx) == 100 && schedulePercent(0, 2, idx) == 0);
+    CHECK(parseHHMM("8") == 480 && parseHHMM("08:30") == 510 && parseHHMM("24:00") == 1440 && parseHHMM("25:00") == -1 && parseHHMM("x") == -1 && parseHHMM("") == -1);
+    schedFromString("1320-420=10@1;");                       // 22:00-07:00 weeknights
+    CHECK(schedulePercent(3 * 60, 2, idx) == 10);            // Tue 03:00 (from Monday night)
+    CHECK(schedulePercent(3 * 60, 6, idx) == 10);            // Sat 03:00 (from Friday night)
+    CHECK(schedulePercent(3 * 60, 0, idx) == 100);           // Sun 03:00 (from Saturday night: weekend)
+    CHECK(schedulePercent(23 * 60, 6, idx) == 100 && schedulePercent(23 * 60, 1, idx) == 10);
+    // form on the Display page
+    auto post = [&](std::map<std::string, std::string> a) { server.args = a; server.routes["POST /display"](); };
+    std::map<std::string, std::string> bs = {{"holdmin","10"},{"bright","50"},{"rgain","100"},{"ggain","0"},{"animevery","5"},{"animspeed","100"},{"flipms","60"},{"flipsteps","12"},{"clock24","1"},{"clkmhz",std::to_string(clkMHz)},{"latblank",std::to_string(latBlank)}};
+    if (clkPhase) bs["clkphase"] = "1";
+    bs["schedOn"] = "1"; bs["sf0"] = "00:00"; bs["st0"] = "00:00"; bs["sp0"] = "0";   // from 00:00 to 00:00 is empty -> removed
+    bs["sf1"] = "22:00"; bs["st1"] = "07:00"; bs["sp1"] = "10"; bs["sd1"] = "0"; bs["sf2"] = "14:00"; bs["st2"] = "00:00"; bs["sp2"] = "0";
+    post(bs); CHECK(schedOn && sched[0].from == 0 && sched[1].from == 1320 && sched[1].to == 420 && sched[1].pct == 10 && sched[2].to == 1440);
+    server.request("GET", "/display", "", ""); CHECK(server.lastBody.find("Use a schedule") != std::string::npos && server.lastBody.find("value=\"22:00\"") != std::string::npos);
+    // a dark period blanks the screen; a message wakes it to 40 %
+    brightness = 200; schedFromString("0-1440=0@0;"); schedOn = true; wakeSet = false; tick(1100);
+    CHECK(dma->bright == 0 && screenDark());
+    req("POST", "/local-api/text", "WAKE"); CHECK(dma->bright == 80);
+    tick(61000); CHECK(dma->bright == 0);
+    mqtt.inject("runboard/a3a4a5/feature/schedule/set", "OFF"); CHECK(!schedOn && dma->bright == 200);
+    tick(100); CHECK(mqtt.pub["runboard/a3a4a5/state"].find("\"f_schedule\":\"OFF\"") != std::string::npos);
+    exitNote(); brightness = 128; applyBrightness(true); }
+  // diagnostics
+  server.args = {}; server.routes["GET /diag"]();
+  CHECK(server.lastBody.find("TD-A3A4A5") != std::string::npos && server.lastBody.find("mailto:support@mintysoft.com") != std::string::npos && server.lastBody.find("Row line A") != std::string::npos);
+  { std::string rep = diagReport().s; std::cout << rep.substr(0, 400) << "...\n";
+    CHECK(rep.find("Board ID: TD-A3A4A5") != std::string::npos && rep.find("Version: v2.0.0") != std::string::npos && rep.find("Recent events") != std::string::npos);
+    CHECK(rep.find(wifiPass.s.size() ? wifiPass.s : "@@none@@") == std::string::npos && rep.find("newpass") == std::string::npos); }
+  server.args = {{"t","rowB"}}; server.routes["POST /diag"](); CHECK(testActive && diagTestKey == "rowB");
+  CHECK(dma->R[0][5] == 255 && dma->R[2][5] == 0 && dma->R[4][5] == 255);
+  server.args = {{"t","halves"}}; server.routes["POST /diag"](); CHECK(dma->R[3][3] == 255 && dma->G[3][3] == 0 && dma->G[20][3] == 255 && dma->R[20][3] == 0);
+  server.args = {{"t","walk"}}; server.routes["POST /diag"](); tick(200); CHECK(diagWalkPos > 0);
+  testActive = false;
+  g_resetReason = ESP_RST_BROWNOUT; { bool found = false; for (auto& p : diagProblems()) if (p.indexOf("power dip") >= 0) found = true; CHECK(found); } g_resetReason = ESP_RST_POWERON;
+  server.args = {}; server.routes["GET /diag.txt"](); CHECK(server.lastBody.find("TurboDMD diagnostics") == 0 && server.sent["Content-Disposition"].find("turbodmd-report.txt") != std::string::npos);
+}
+
+
+// ---------------- v1.2.4: original Run-DMD card read directly ----------------
+void insertCard(const char* path) {   // like a restart with this card in the slot
+  stopAnimation(); if (rawDrv != 0xFF) { sdcard_uninit(rawDrv); rawDrv = 0xFF; }
+  cardKind = KIND_NONE; cardVersion = ""; g_rawImgPath = path;
+  if (openRunDmdCard()) cardKind = KIND_RUNDMD;
+  sdOk = cardKind != KIND_NONE; animTotal = 0; enabledAnims.clear();
+  if (sdOk) loadAnimIndex();
+}
+void rawtests() {
+  const char* img = getenv("RD_IMG"); const char* exp = getenv("RD_EXP");
+  if (!img || !exp) { std::cout << "raw card tests SKIPPED (set RD_IMG and RD_EXP)\n"; return; }
+  // a card that isn't a Run-DMD card (blank) is not used, and the disk is released
+  insertCard((std::string(exp) + "/blank.img").c_str());
+  CHECK(!sdOk && cardKind == KIND_NONE && rawDrv == 0xFF && cardText() == "not found");
+  insertCard(img);
+  CHECK(sdOk && cardKind == KIND_RUNDMD);
+  CHECK(animTotal == atoi(getenv("RD_TOTAL"))); CHECK((int)enabledAnims.size() == atoi(getenv("RD_ENABLED")));
+  CHECK(cardText() == std::string("Run-DMD card ") + getenv("RD_VER"));
+  std::cout << "card: " << cardText().c_str() << ", " << animTotal << " animations, " << enabledAnims.size() << " enabled, " << g_rawReads << " block reads\n";
+  // every listed animation plays frame-for-frame the same as the PC decoder (rundmd_card.py)
+  FILE* L = fopen((std::string(exp) + "/list.txt").c_str(), "r"); int idx, n, en; char name[64];
+  while (fscanf(L, "%d %d %d %63s", &idx, &n, &en, name) == 4) {
+    CHECK(findAnimByName(name) == idx);
+    CHECK((std::find(enabledAnims.begin(), enabledAnims.end(), idx) != enabledAnims.end()) == (en == 1));
+    std::vector<uint8_t> want(4096 * n);
+    FILE* E = fopen((std::string(exp) + "/" + std::to_string(idx) + ".bin").c_str(), "rb"); CHECK(fread(want.data(), 1, want.size(), E) == want.size()); fclose(E);
+    CHECK(startAnimation(idx)); CHECK(player.active && player.raw && player.name == name);
+    int shown = 0, bad = 0;
+    while (player.active) {
+      int before = player.step; player.nextAt = millis(); serviceAnimation();
+      if (!player.active) break;
+      if (player.step == before + 1) { if (memcmp(canvas.getBuffer(), want.data() + 4096 * shown, 4096)) bad++; shown++; }
+    }
+    CHECK(shown == n); CHECK(bad == 0);
+    if (bad || shown != n) std::cout << "  anim " << idx << " " << name << ": shown " << shown << "/" << n << ", wrong frames " << bad << "\n";
+  }
+  fclose(L);
+  CHECK(findAnimByName("x-men_06") > 0);              // case-insensitive prefix match
+  CHECK(findAnimByName("NO_SUCH_ANIMATION") == -1);
+  CHECK(!startAnimation(0)); CHECK(!startAnimation(60000));
+  // Local API and settings page work with the Run-DMD card
+  req("POST", "/local-api/animation", "{\"name\":\"HURRICANE_017\"}"); CHECK(api.lastCode == 201 && api.lastBody.find("{\"ok\":true,\"index\":") == 0);
+  CHECK(showingText() == "animation HURRICANE_017");
+  tick(60000); CHECK(!player.active);
+  server.request("GET", "/", "", ""); CHECK(server.lastBody.find("Run-DMD card") != std::string::npos);
+  CHECK(g_rawWrites == 0);                            // the card is never written
+}
+
+// ---------------- 2.0.0 "Family 2.0" ----------------
+bool has(const std::string& hay, const char* needle) { return hay.find(needle) != std::string::npos; }
+// A tiny made-up Run-DMD card (the format in the comment above openRunDmdCard): 4 animations, one switched off
+void makeSynthCard(const char* path) {
+  std::vector<uint8_t> img(512 * 400, 0);
+  memcpy(img.data(), "DGD", 3); memcpy(img.data() + 0x1EF, "T001|TEST|", 10);
+  const char* names[4] = {"ATTACK_FROM_MARS_001", "ATTACK_FROM_MARS_002", "MEDIEVAL_MADNESS_012", "TWILIGHT_ZONE_003"};
+  for (int i = 0; i < 4; i++) {
+    uint8_t* e = img.data() + 512 * (100 + i); uint32_t start = 200 + i * 10;
+    e[0] = 0; e[1] = i + 1; e[2] = i != 1; e[3] = 1; e[4] = start >> 24; e[5] = start >> 16; e[6] = start >> 8; e[7] = start; e[8] = 1;
+    strcpy((char*)e + 20, names[i]);
+    uint8_t* pl = img.data() + 512 * start; pl[0] = 1; pl[1] = 5;
+  }
+  FILE* f = fopen(path, "wb"); fwrite(img.data(), 1, img.size(), f); fclose(f);
+}
+void familytests() {
+  const char* PAGES[8] = {"/", "/display", "/features", "/files", "/wifi", "/updates", "/diag", "/info"};
+  exitNote(); endInfo(); testActive = false; stopTimer(); tick(100);
+  // --- names ---
+  CHECK(String(FW_VERSION) == "2.0.0" && String(PRODUCT) == "turbodmd" && hostName == "turbodmd" && String(AP_NAME) == "TurboDMD-Setup" && boardId() == "TD-A3A4A5");
+  CHECK(devId == "runboard_a3a4a5" && mqBase == "runboard/a3a4a5");      // Home Assistant ids are kept
+  // --- every page: same menu in the same order, shared style, footer, and the old name nowhere ---
+  for (auto p : PAGES) {
+    server.page("GET", p); const std::string& b = server.lastBody;
+    CHECK(server.lastCode == 200);
+    size_t a = b.find("<nav>"), z = b.find("</nav>"); CHECK(a != std::string::npos && z != std::string::npos);
+    std::string names; if (a != std::string::npos) { std::string nav = b.substr(a, z - a); size_t q = 0; while ((q = nav.find('>', nav.find("<a ", q))) != std::string::npos && q < nav.size()) { size_t e = nav.find("</a>", q); if (e == std::string::npos) break; names += nav.substr(q + 1, e - q - 1) + "|"; q = e; } }
+    CHECK(names == "Home|Display|Features|Files|Wi-Fi|Updates|Diagnostics|Info|");
+    if (names != "Home|Display|Features|Files|Wi-Fi|Updates|Diagnostics|Info|") std::cout << "  menu on " << p << ": " << names << "\n";
+    CHECK(has(b, "href=/family.css") && has(b, "src=/logo.png") && has(b, "<footer>TurboDMD v2.0.0 &middot; TD-A3A4A5") && has(b, "Sign out"));
+    CHECK(has(b, std::string("<a href=" + std::string(p) + " class=on>").c_str()));
+    CHECK(!has(b, "Runboard") && !has(b, "runboard") && !has(b, "RUNBOARD") && !has(b, "coreboard") && !has(b, "corekeeper"));
+    if (has(b, "unboard")) std::cout << "  old name on " << p << "\n";
+  }
+  CHECK(!has(diagReport().s, "unboard") && !has(diagReport().s, "Score"));
+  server.page("GET", "/family.css"); CHECK(server.lastCode == 200 && has(server.lastBody, "--accent") && has(server.lastBody, ".banner"));
+  server.page("GET", "/logo.png"); CHECK(server.lastCode == 200 && server.lastBody.size() == LOGO_PNG_LEN && server.lastBody.compare(1, 3, "PNG") == 0);
+  server.page("GET", "/settings"); CHECK(server.lastCode == 303 && server.sent["Location"] == "/display");   // the page's old address
+  // --- keys and passwords are never sent back to the browser ---
+  apiKey = "API-KEY-SECRET"; fbKey = "FOOTBALL-SECRET"; trKey = "TRAINS-SECRET"; mqPass = "MQTT-SECRET"; adminPass = "ADMIN-SECRET"; wifiPass = "WIFI-SECRET";
+  for (auto p : PAGES) { server.page("GET", p); for (auto sec : {"API-KEY-SECRET", "FOOTBALL-SECRET", "TRAINS-SECRET", "MQTT-SECRET", "ADMIN-SECRET", "WIFI-SECRET"}) CHECK(!has(server.lastBody, sec)); }
+  server.page("GET", "/diag.txt"); for (auto sec : {"API-KEY-SECRET", "FOOTBALL-SECRET", "TRAINS-SECRET", "MQTT-SECRET", "ADMIN-SECRET", "WIFI-SECRET"}) CHECK(!has(server.lastBody, sec));
+  std::map<std::string, std::string> d = {{"holdmin","10"},{"bright","50"},{"rgain","100"},{"ggain","0"},{"animevery","5"},{"animspeed","100"},{"flipms","60"},{"flipsteps","12"},{"clock24","1"},{"clkmhz",std::to_string(clkMHz)},{"latblank",std::to_string(latBlank)},{"key",""}};
+  if (clkPhase) d["clkphase"] = "1";
+  restartPending = false;
+  server.page("POST", "/display", d); CHECK(apiKey == "API-KEY-SECRET" && !restartPending);            // blank box keeps the key
+  { auto d2 = d; d2["key"] = " NEW-KEY "; server.page("POST", "/display", d2); CHECK(apiKey == "NEW-KEY"); }
+  { auto d2 = d; d2["key__clear"] = "1"; server.page("POST", "/display", d2); CHECK(apiKey == ""); }
+  server.page("POST", "/features", {{"fbKey",""},{"trKey","T2"},{"mqPass__clear","1"},{"fTimer","1"},{"ievery","0"},{"isecs","10"}});
+  CHECK(fbKey == "FOOTBALL-SECRET" && trKey == "T2" && mqPass == "" && featTimer);
+  apiKey = "k1";
+  // --- brightness is a percentage for people, 0-255 for the panel driver; there and back is exact ---
+  { bool same = true; for (int p = 0; p <= 100; p++) { brightness = pctToBrightness(p); if (brightnessPct() != p) same = false; } CHECK(same); CHECK(pctToBrightness(100) == 255 && pctToBrightness(0) == 0 && pctToBrightness(250) == 255); }
+  { auto d2 = d; d2["bright"] = "30"; server.page("POST", "/display", d2); CHECK(brightness == 77 && brightnessPct() == 30);
+    server.page("GET", "/display"); CHECK(has(server.lastBody, "name=bright min=0 max=100 value=30")); }
+  // --- 1.2.4 bug: a schedule change saved together with a panel timing change was lost ---
+  { auto d2 = d; d2["clkmhz"] = clkMHz == 16 ? "20" : "16"; d2["schedOn"] = "1"; d2["sf0"] = "21:00"; d2["st0"] = "06:30"; d2["sp0"] = "15"; d2["sd0"] = "2";
+    schedOn = false; schedFromString(""); restartPending = false;
+    server.page("POST", "/display", d2);
+    CHECK(restartPending && server.lastCode == 200 && has(server.lastBody, "Restarting"));
+    CHECK(schedOn && sched[0].from == 21 * 60 && sched[0].to == 6 * 60 + 30 && sched[0].pct == 15 && sched[0].days == 2);
+    restartPending = false; schedOn = false; schedFromString(""); saveSchedule(); applyBrightness(true); }
+  // --- 1.2.4 bug: an animation name that isn't on the card did nothing and said nothing ---
+  server.page("POST", "/play", {{"a","NO_SUCH_THING"}}); CHECK(server.lastCode == 303);
+  server.page("GET", "/"); CHECK(has(server.lastBody, "No animation played") || has(server.lastBody, "No animation called"));
+  server.page("GET", "/"); CHECK(!has(server.lastBody, "No animation"));                               // said once
+  server.page("POST", "/timer", {{"a","start"},{"d","soon"}}); server.page("GET", "/"); CHECK(has(server.lastBody, "Timer not started") && !timer.running);
+  // --- Home: warning until the starting password is changed, update banner, pause and restart ---
+  adminPass = ADMIN_PASS; updAvail = false; otaPending = false;
+  server.page("GET", "/"); CHECK(has(server.lastBody, "Change the password") && !has(server.lastBody, "is available"));
+  { bool found = false; for (auto& p : diagProblems()) if (p.indexOf("starting password") >= 0) found = true; CHECK(found); }
+  adminPass = "something-else"; updAvail = true; updLatest = "2.1";
+  server.page("GET", "/"); CHECK(!has(server.lastBody, "Change the password") && has(server.lastBody, "Version 2.1 is available"));
+  otaPending = true; server.page("GET", "/"); CHECK(has(server.lastBody, "is on trial")); otaPending = false; updAvail = false; updLatest = "";
+  brightness = 128; applyBrightness(true); CHECK(dma->bright == 128);
+  server.page("POST", "/system", {{"a","pause"}}); CHECK(displayPaused && dma->bright == 0 && showingText() == "paused (panel dark)");
+  req("POST", "/local-api/text", "STILL DARK"); tick(1500); CHECK(dma->bright == 0);                    // a message doesn't light a paused panel
+  server.page("GET", "/"); CHECK(has(server.lastBody, "Resume display"));
+  server.page("POST", "/system", {{"a","resume"}}); CHECK(!displayPaused && dma->bright > 0); exitNote(); tick(61000);
+  { int r0 = ESP.restarts; restartPending = false; server.page("POST", "/system", {{"a","restart"}}); CHECK(restartPending && has(server.lastBody, "Restarting")); tick(900); CHECK(ESP.restarts == r0); tick(300); CHECK(ESP.restarts > r0); restartPending = false; }
+  // --- Show logo ---
+  server.page("POST", "/logotest"); CHECK(testActive && litPixels() > 500 && !startupInfoPending);
+  { int blueish = 0, same = 0; for (int i = 0; i < 4096; i++) { uint8_t v = LOGO_PANEL[i]; if (dma->R[i / 128][i % 128] == LEVEL[v >> 4] && dma->G[i / 128][i % 128] == LEVEL[v & 15]) same++; } CHECK(same == 4096 && blueish == 0); }
+  tick(29000); CHECK(testActive); tick(2000); CHECK(!testActive);
+  server.page("POST", "/diag", {{"t","red"}}); CHECK(testActive); server.page("POST", "/diag", {{"t","stop"}}); CHECK(!testActive);
+  // --- SHA-256: the published test vectors, and a longer one checked against Python's hashlib ---
+  { Sha256 a; CHECK(a.hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    Sha256 b; b.update((const uint8_t*)"abc", 3); CHECK(b.hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    Sha256 c; std::string k(1000, 'a'); for (size_t i = 0; i < k.size(); i += 7) c.update((const uint8_t*)k.data() + i, std::min<size_t>(7, k.size() - i));
+    CHECK(c.hex() == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"); }
+  // --- updates: checked by SHA-256, refused for another product, nothing kept from a bad download ---
+  { std::string fw; for (int i = 0; i < 200; i++) fw += "FIRMWARE-IMAGE-";
+    const char* good = "88912b64c6dd312921b3b0e041a356c63b74aad431f3bf63ca7ed3b42bf57a93";
+    g_web["https://example.org/fw.bin"] = {200, fw};
+    g_web[updateUrl.s] = {200, std::string("{\"product\":\"turbodmd\",\"version\":\"2.1\",\"bin\":\"https://example.org/fw.bin\",\"sha256\":\"") + good + "\"}"};
+    CHECK(checkForUpdate() && updAvail && updSha == good);
+    int e0 = Update.ended, a0 = Update.aborted;
+    CHECK(installUpdate() && Update.got == fw && Update.ended == e0 + 1 && Update.aborted == a0); testActive = false;
+    g_httpNoSize = true; CHECK(installUpdate() && Update.got == fw && Update.ended == e0 + 2); g_httpNoSize = false; testActive = false;   // a server that doesn't say the size
+    { std::string up = good; for (auto& ch : up) ch = toupper(ch); CHECK(installFrom("https://example.org/fw.bin", "", up.c_str())); testActive = false; }   // capitals in the feed are fine
+    g_web["https://example.org/fw.bin"] = {200, fw + "X"};                                            // one byte different
+    CHECK(!installUpdate() && has(updErr.s, "checksum") && Update.aborted == a0 + 1 && Update.ended == e0 + 3 && Update.got.empty() && !testActive);
+    g_web[updateUrl.s] = {200, "{\"product\":\"turbodmd-colour\",\"version\":\"9.9.9\",\"bin\":\"https://example.org/fw.bin\"}"};
+    CHECK(!checkForUpdate() && !updAvail && has(updErr.s, "different product") && updBin == "" && !autoUpdateDue());
+    server.page("POST", "/updates", {{"a","install"}}); CHECK(!installPending);
+    g_web[updateUrl.s] = {200, "{\"version\":\"2.1\",\"bin\":\"https://example.org/fw.bin\",\"previous\":[{\"product\":\"turbodmd-colour\",\"version\":\"1.1.0\",\"bin\":\"x\"},{\"version\":\"1.2.4\",\"bin\":\"y\",\"sha256\":\"abc\"}]}"};
+    CHECK(checkForUpdate() && updAvail && previousReleases.size() == 1 && previousReleases[0].version == "1.2.4" && previousReleases[0].sha == "abc");   // no product name = a feed from before 2.0.0
+    g_web[updateUrl.s] = {404, ""}; updAvail = false; updLatest = ""; updErr = ""; previousReleases.clear(); }
+  // --- signing in: own page, wrong password said plainly, "keep me signed in", sign out ---
+  { server.authOk = false; adminPass = "open sesame"; forgetSessions(); loginFails = 0; loginLockUntil = 0;
+    for (auto p : PAGES) { server.headers.clear(); server.page("GET", p); CHECK(server.lastCode == 303 && server.sent["Location"] == "/login"); }
+    for (auto p : {"/text", "/mode", "/timer", "/play", "/system", "/display", "/features", "/wifi", "/updates", "/diag", "/test", "/colourtest", "/logotest", "/infonow"}) { server.page("POST", p, {{"a","restart"}}); CHECK(server.lastCode == 401 && !restartPending); }
+    server.page("GET", "/diag.txt"); CHECK(server.lastCode == 303);
+    server.page("GET", "/family.css"); CHECK(server.lastCode == 200); server.page("GET", "/logo.png"); CHECK(server.lastCode == 200);
+    server.page("GET", "/login"); CHECK(server.lastCode == 200 && has(server.lastBody, "Keep me signed in") && has(server.lastBody, ">Show</button>") && has(server.lastBody, "autocomplete=current-password") && !has(server.lastBody, "<nav>"));
+    server.page("POST", "/login", {{"password","Open Sesame"},{"keep","1"}}); CHECK(server.lastCode == 200 && has(server.lastBody, "Wrong password") && !server.sent.count("Set-Cookie"));
+    server.page("POST", "/login", {{"password","open sesame"},{"keep","1"}});
+    std::string ck = server.sent["Set-Cookie"]; CHECK(server.lastCode == 303 && server.sent["Location"] == "/" && ck.rfind("td=", 0) == 0 && has(ck, "Max-Age=31536000") && has(ck, "HttpOnly"));
+    std::string tok = ck.substr(3, 32); CHECK(tok.find(';') == std::string::npos);
+    server.headers["Cookie"] = "other=1; td=" + tok; server.page("GET", "/"); CHECK(server.lastCode == 200 && has(server.lastBody, "<h1>Home</h1>"));
+    server.page("GET", "/login"); CHECK(server.lastCode == 303);                                        // already in: straight to Home
+    server.headers["Cookie"] = "xtd=" + tok; server.page("GET", "/"); CHECK(server.lastCode == 303);   // not our cookie
+    server.headers["Cookie"] = "td=00000000000000000000000000000000"; server.page("GET", "/"); CHECK(server.lastCode == 303);
+    server.headers["Cookie"] = "td="; server.page("GET", "/"); CHECK(server.lastCode == 303);
+    server.page("POST", "/system", {{"a","pause"}}); CHECK(server.lastCode == 401 && !displayPaused && has(server.lastBody, "not signed in"));
+    // remembered across a restart (stored), up to 5 devices
+    CHECK(has(prefPut()["sess"], tok.c_str())); prefStrOverride()["sess"] = prefPut()["sess"]; for (auto& x : sessions) x = ""; loadSessions(); prefStrOverride().erase("sess");
+    server.headers["Cookie"] = "td=" + tok; server.page("GET", "/wifi"); CHECK(server.lastCode == 200);
+    // without the tick box the pass lasts only until the browser closes
+    server.headers.clear(); server.page("POST", "/login", {{"password","open sesame"}}); CHECK(server.lastCode == 303 && !has(server.sent["Set-Cookie"], "Max-Age"));
+    // sign out forgets this device only
+    std::string tok2 = server.sent["Set-Cookie"].substr(3, 32);
+    server.headers["Cookie"] = "td=" + tok2; server.page("POST", "/logout"); CHECK(server.lastCode == 303 && has(server.sent["Set-Cookie"], "Max-Age=0"));
+    server.page("GET", "/"); CHECK(server.lastCode == 303);
+    server.headers["Cookie"] = "td=" + tok; server.page("GET", "/"); CHECK(server.lastCode == 200);
+    // five wrong tries: a minute's wait, even with the right password
+    server.headers.clear(); for (int i = 0; i < 5; i++) server.page("POST", "/login", {{"password","guess"}});
+    server.page("POST", "/login", {{"password","open sesame"}}); CHECK(server.lastCode == 200 && has(server.lastBody, "Too many wrong tries"));
+    g_millis += 61000; server.page("POST", "/login", {{"password","open sesame"}}); CHECK(server.lastCode == 303);
+    // a sixth device pushes the oldest one off; the newest five stay
+    { std::string first = tok, last; server.headers.clear();
+      for (int i = 0; i < 5; i++) { server.page("POST", "/login", {{"password","open sesame"},{"keep","1"}}); last = server.sent["Set-Cookie"].substr(3, 32); }
+      server.headers["Cookie"] = "td=" + first; server.page("GET", "/"); CHECK(server.lastCode == 303);
+      server.headers["Cookie"] = "td=" + last; server.page("GET", "/"); CHECK(server.lastCode == 200);
+      tok = last; }
+    // changing the password signs every device out
+    server.headers["Cookie"] = "td=" + tok;
+    server.page("POST", "/wifi", {{"a","pass"},{"p1","secret1 "},{"p2","secret1 "}}); CHECK(has(server.lastBody, "NOT changed: the password has a space") && adminPass == "open sesame");
+    server.page("POST", "/wifi", {{"a","pass"},{"p1","secret1"},{"p2","secret2"}}); CHECK(has(server.lastBody, "NOT changed: the two passwords") && adminPass == "open sesame");
+    server.page("POST", "/wifi", {{"a","pass"},{"p1","abc"},{"p2","abc"}}); CHECK(has(server.lastBody, "NOT changed: the password needs at least 6") && adminPass == "open sesame" && !restartPending);
+    server.page("POST", "/wifi", {{"a","pass"},{"p1","secret1"},{"p2","secret1"}}); CHECK(has(server.lastBody, "Password changed") && adminPass == "secret1" && restartPending);
+    restartPending = false; server.page("GET", "/"); CHECK(server.lastCode == 303);
+    server.headers.clear(); server.authOk = true; }
+  // --- Wi-Fi page: name on the network and time zone ---
+  CHECK(cleanHost("Games Room!") == "gamesroom" && cleanHost("-my--board-") == "my--board" && cleanHost("") == "turbodmd" && cleanHost("TURBODMD-2") == "turbodmd-2" && cleanHost(String(std::string(50, 'a'))).length() == 30);
+  restartPending = false; prefPut().clear();
+  server.page("POST", "/wifi", {{"a","host"},{"host","turbodmd"}}); CHECK(!restartPending && server.lastCode == 303);            // no change, no restart
+  server.page("POST", "/wifi", {{"a","host"},{"host","Games Room"}}); CHECK(hostName == "gamesroom" && restartPending && prefPut()["host"] == "gamesroom" && has(server.lastBody, "gamesroom.local"));
+  restartPending = false; drawStartupInfo(); testActive = false; server.page("GET", "/wifi"); CHECK(has(server.lastBody, "value=\"gamesroom\""));
+  hostName = "turbodmd"; saveFeatures();
+  CHECK(tzName == "Europe/London" && String(tzPosix()) == "GMT0BST,M3.5.0/1,M10.5.0");
+  server.page("POST", "/wifi", {{"a","tz"},{"tz","America/New_York"}}); CHECK(tzName == "America/New_York" && String(tzPosix()) == "EST5EDT,M3.2.0,M11.1.0" && prefPut()["tz"] == "America/New_York");
+  server.page("POST", "/wifi", {{"a","tz"},{"tz","Mars/Olympus"}}); CHECK(tzName == "America/New_York");
+  server.page("GET", "/wifi"); CHECK(has(server.lastBody, "value=\"America/New_York\" selected"));
+  tzName = "Europe/London"; saveFeatures();
+  // --- setup hotspot page: no menu, clear messages ---
+  apMode = true; wifiSsid = "";
+  server.page("GET", "/setup"); CHECK(server.lastCode == 200 && !has(server.lastBody, "<nav>") && !has(server.lastBody, "Sign out") && has(server.lastBody, "HomeNet") && !has(server.lastBody, "Current admin password"));
+  server.page("POST", "/setup", {{"ssid",""}}); CHECK(has(server.lastBody, "Pick a network first"));
+  server.page("POST", "/setup", {{"ssid","HomeNet"},{"pass","pw"},{"apass","abc"}}); CHECK(has(server.lastBody, "NOT changed") && wifiSsid == "" && !restartPending);
+  server.page("POST", "/setup", {{"ssid","HomeNet"},{"pass","pw"},{"apass","better-pass"}}); CHECK(wifiSsid == "HomeNet" && adminPass == "better-pass" && restartPending && has(server.lastBody, "turbodmd.local"));
+  restartPending = false; apMode = false; testActive = false;
+  // --- Home Assistant: the scorekeeper switch is removed, the rest keep their ids ---
+  CHECK(mqtt.pub.count("homeassistant/switch/runboard_a3a4a5/f_scorekeeper/config") && mqtt.pub["homeassistant/switch/runboard_a3a4a5/f_scorekeeper/config"] == "");
+  CHECK(has(mqtt.pub["homeassistant/switch/runboard_a3a4a5/f_timers/config"], "\"name\":\"TurboDMD\"") && has(mqtt.pub["homeassistant/switch/runboard_a3a4a5/f_timers/config"], "\"obj_id\":\"runboard_f_timers\""));
+  mqttDirty = true; tick(200); CHECK(!has(mqtt.pub["runboard/a3a4a5/state"], "scorekeeper") && has(mqtt.pub["runboard/a3a4a5/state"], "\"f_schedule\""));
+  // --- Files page: reads the card, never writes it ---
+  server.page("GET", "/files"); CHECK(server.lastCode == 200 && has(server.lastBody, "not found") && !has(server.lastBody, "Your animations"));
+  makeSynthCard("/tmp/rb/synth.img"); g_rawWrites = 0;
+  insertCard("/tmp/rb/synth.img"); CHECK(sdOk && cardKind == KIND_RUNDMD && animTotal == 4 && enabledAnims.size() == 3 && cardText() == "Run-DMD card T001|TEST");
+  server.page("GET", "/files"); { const std::string& b = server.lastBody;
+    CHECK(has(b, "Run-DMD card T001|TEST") && has(b, "ATTACK_FROM_MARS_001") && has(b, "TWILIGHT_ZONE_003") && has(b, "4 animations. Page 1 of 1"));
+    CHECK(has(b, "<td>2</td><td>ATTACK_FROM_MARS_002</td><td>no</td>") && has(b, "<td>3</td><td>MEDIEVAL_MADNESS_012</td><td>yes</td>")); }
+  server.page("GET", "/files", {{"q","<script>alert(1)</script>"}}); CHECK(!has(server.lastBody, "<script>alert"));
+  server.page("GET", "/files", {{"q","mars"}}); CHECK(has(server.lastBody, "2 found") && has(server.lastBody, "ATTACK_FROM_MARS_002") && !has(server.lastBody, "TWILIGHT") && !has(server.lastBody, "<script>alert"));
+  server.page("GET", "/files", {{"q","zzz"}}); CHECK(has(server.lastBody, "No animation has"));
+  server.page("POST", "/play", {{"a","3"},{"back","/files?p=0&q=MED"}}); CHECK(server.lastCode == 303 && server.sent["Location"] == "/files?p=0&q=MED" && player.active && player.name == "MEDIEVAL_MADNESS_012");
+  stopAnimation();
+  server.page("POST", "/play", {{"a","twilight"}}); CHECK(player.active && player.name == "TWILIGHT_ZONE_003"); stopAnimation();
+  server.page("POST", "/play", {{"a","NOPE"},{"back","http://evil.example/"}}); CHECK(server.sent["Location"] == "/" && !player.active);
+  server.page("GET", "/"); CHECK(has(server.lastBody, "No animation called &quot;NOPE&quot; was found") && has(server.lastBody, "4 animations"));
+  server.page("POST", "/play", {{"random","1"}}); CHECK(player.active); stopAnimation();
+  CHECK(g_rawWrites == 0);
+  insertCard(nullptr); CHECK(!sdOk);
+  server.page("GET", "/nope"); CHECK(server.lastCode == 404);
+  exitNote(); showCurrent();
+}
+
+int main() {
+  setup();
+  // start-up: the logo for 5 s, then version, IP address and name for 10 s
+  CHECK(testActive && startupInfoPending && litPixels() > 500);
+  { int same = 0; for (int i = 0; i < 4096; i++) { uint8_t v = LOGO_PANEL[i]; if (dma->R[i / 128][i % 128] == LEVEL[v >> 4] && dma->G[i / 128][i % 128] == LEVEL[v & 15]) same++; } CHECK(same == 4096); }
+  tick(4000); CHECK(testActive && startupInfoPending);
+  tick(2000); CHECK(testActive && !startupInfoPending);
+  tick(8000); CHECK(testActive); tick(3000); CHECK(!testActive);
+  CHECK(!noteMode);
+  req("GET", "/local-api/message", "");   // empty key setting: any key accepted
+  CHECK(api.lastCode == 200 && api.lastBody == "[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]");
+  apiKey = "k1";
+  req("GET", "/local-api/message", "", "wrong"); CHECK(api.lastCode == 401);
+  req("POST", "/local-api/message", boardStr(0), "wrong"); CHECK(api.lastCode == 401);
+  req("POST", "/local-api/message", "[[1,2", "wrong"); CHECK(api.lastCode == 400);   // bad json before key, like vesta_emu.py
+  req("POST", "/local-api/message", ""); CHECK(api.lastCode == 400);
+  req("POST", "/local-api/message", "[[1,2,3]]"); CHECK(api.lastCode == 400);
+  std::string r15 = row(std::vector<int>(15, 1)), r16 = row(std::vector<int>(16, 1));
+  req("POST", "/local-api/message", "[" + r15 + "," + r15 + "]"); CHECK(api.lastCode == 400);
+  req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + r15 + "," + r15 + "]"); CHECK(api.lastCode == 400);
+  req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + r16 + "]"); CHECK(api.lastCode == 400);
+  std::string bad72 = r15; bad72.replace(1, 1, "72"); req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + bad72 + "]"); CHECK(api.lastCode == 400);
+  std::string badneg = r15; badneg.replace(1, 1, "-1"); req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + badneg + "]"); CHECK(api.lastCode == 400);
+  std::string badf = r15; badf.replace(1, 1, "1.5"); req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + badf + "]"); CHECK(api.lastCode == 400);
+  std::string bads = r15; bads.replace(1, 1, "\"A\""); req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + bads + "]"); CHECK(api.lastCode == 400);
+  std::string badb = r15; badb.replace(1, 1, "true"); req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + badb + "]"); CHECK(api.lastCode == 400);
+  req("POST", "/local-api/message", "{\"text\":\"HELLO\"}"); CHECK(api.lastCode == 400);
+  CHECK(!noteMode);
+  // valid bare message
+  req("POST", "/local-api/message", boardStr(0)); CHECK(api.lastCode == 201 && api.lastBody == "{\"message\":\"ok\"}");
+  CHECK(noteMode);
+  tick(100);
+  dump("/tmp/rb/out0.txt");
+  req("GET", "/local-api/message", ""); CHECK(api.lastBody == boardStr(0));
+  req("POST", "/local-api/message", boardStr(45)); CHECK(api.lastCode == 201);
+  tick(100); dump("/tmp/rb/out45.txt");
+  // hold: 10 min default
+  tick(9 * 60000); CHECK(noteMode);
+  req("POST", "/local-api/message", boardStr(3)); CHECK(api.lastCode == 201);   // restarts timer
+  tick(9 * 60000 + 30000); CHECK(noteMode);
+  tick(31000); CHECK(!noteMode);
+  req("GET", "/local-api/message", ""); CHECK(api.lastBody == boardStr(3));   // last message kept
+  // transition: column from the clock -> starts blank, builds left to right
+  std::string full = "[" + r15 + "," + r15 + "," + r15 + "]";
+  req("POST", "/local-api/message", "{\"characters\":" + full + ",\"strategy\":\"column\",\"step_interval_ms\":100,\"step_size\":1}");
+  CHECK(api.lastCode == 201); CHECK(revealing);
+  CHECK(shown[0][0] == 0);
+  g_millis += 1; loop();  CHECK(shown[0][0] == 1 && shown[0][1] == 0);
+  g_millis += 100; loop(); CHECK(shown[0][1] == 1 && shown[0][2] == 0);
+  tick(2000); CHECK(!revealing && shown[2][14] == 1);
+  // reverse-column / edges / row / diagonal / random all finish with the full message
+  const char* strats[] = {"reverse-column", "edges-to-center", "row", "diagonal", "random", "nonsense"};
+  for (auto s : strats) {
+    req("POST", "/local-api/message", "{\"characters\":" + boardStr(7) + ",\"strategy\":\"" + s + "\",\"step_interval_ms\":60}");
+    CHECK(api.lastCode == 201);
+    tick(4000); CHECK(!revealing && memcmp(shown, board, sizeof(board)) == 0);
+  }
+  // edges-to-center order: column 0 then 14 then 1
+  req("POST", "/local-api/message", "[" + r15 + "," + r15 + "," + r15 + "]"); tick(50);
+  { std::string z = "[" + row(std::vector<int>(15, 2)) + "," + row(std::vector<int>(15, 2)) + "," + row(std::vector<int>(15, 2)) + "]";
+    req("POST", "/local-api/message", "{\"characters\":" + z + ",\"strategy\":\"edges-to-center\"}");
+    g_millis += 1; loop(); CHECK(shown[0][0] == 2 && shown[0][14] == 1);
+    g_millis += 40; loop(); CHECK(shown[0][14] == 2 && shown[0][1] == 1);
+    g_millis += 40; loop(); CHECK(shown[0][1] == 2 && shown[0][13] == 1); }
+  // step_size 3 with row: done after one step
+  req("POST", "/local-api/message", "{\"characters\":" + boardStr(9) + ",\"strategy\":\"row\",\"step_size\":3}");
+  g_millis += 1; loop(); CHECK(!revealing && memcmp(shown, board, sizeof(board)) == 0);
+  // hold 0 = permanent
+  holdMin = 0; req("POST", "/local-api/message", boardStr(1)); tick(100); g_millis += 3600000UL; loop(); CHECK(noteMode);
+  // emu/mode
+  holdMin = 10;
+  req("POST", "/emu/mode", "{\"mode\":\"dmd\"}", ""); CHECK(api.lastCode == 200 && api.lastBody == "{\"note_mode\":false}" && !noteMode);
+  req("POST", "/emu/mode", "{\"mode\":\"note\"}", ""); CHECK(api.lastBody == "{\"note_mode\":true}" && noteMode && !holdArmed);
+  req("POST", "/emu/mode", "{\"mode\":\"toggle\"}", ""); CHECK(api.lastBody == "{\"note_mode\":false}");
+  req("POST", "/emu/mode", "{\"mode\":\"toggle\"}", ""); CHECK(api.lastBody == "{\"note_mode\":true}" && holdArmed);
+  req("POST", "/emu/mode", "{\"mode\":\"bogus\"}", ""); CHECK(api.lastCode == 200);
+  // enablement, 404
+  req("POST", "/local-api/enablement", "", ""); CHECK(api.lastCode == 200 && api.lastBody == "{\"message\":\"Local API enabled\"}"   /* 2.0.0: the key is never given out */);
+  req("GET", "/nope", ""); CHECK(api.lastCode == 404);
+  // flip option for plain messages
+  flipEffect = true; req("POST", "/local-api/message", boardStr(20)); CHECK(flipping); tick(5000); CHECK(!flipping && memcmp(shown, board, sizeof(board)) == 0);
+  // text extra
+  req("POST", "/local-api/text", "HELLO WORLD|HI"); CHECK(api.lastCode == 201); std::cout << api.lastBody << "\n";
+  // panel timing settings: defaults, page shows them, change -> restart, no change -> no restart
+  CHECK(clkMHz == 8 && clkPhase && latBlank == 4);
+  server.request("GET", "/display", "", ""); CHECK(server.lastBody.find("value=8 selected") != std::string::npos);
+  auto post = [&](std::map<std::string, std::string> a) { server.args = a; server.routes["POST /display"](); };
+  std::map<std::string, std::string> base = {{"holdmin","10"},{"bright","50"},{"rgain","100"},{"ggain","0"},{"animevery","5"},{"animspeed","100"},{"flipms","60"},{"flipsteps","12"},{"clock24","1"},{"clkmhz","8"},{"clkphase","1"},{"latblank","4"}};
+  post(base); tick(2000); CHECK(ESP.restarts == 0 && brightness == 128 && brightnessPct() == 50);
+  auto b2 = base; b2["clkmhz"] = "10"; b2.erase("clkphase"); b2["latblank"] = "8";
+  post(b2); CHECK(server.lastCode == 200 && clkMHz == 10 && !clkPhase && latBlank == 8);
+  tick(500); CHECK(ESP.restarts == 0); tick(700); CHECK(ESP.restarts >= 1);
+  auto b3 = base; b3["clkmhz"] = "3"; b3["latblank"] = "99"; post(b3); CHECK(clkMHz == 10 && latBlank == 8);
+  // colour test pattern: red band, green band, amber band, red->green crossfade
+  invertData = false; swapPanels = false;
+  server.args = {}; server.routes["POST /colourtest"](); CHECK(testActive);
+  CHECK(dma->R[0][120] == 255 && dma->G[0][120] == 0);      // band 1: bright red
+  CHECK(dma->R[8][120] == 0 && dma->G[8][120] == 255);      // band 2: bright green
+  CHECK(dma->R[16][120] == 255 && dma->G[16][120] == 255);  // band 3: bright amber
+  CHECK(dma->R[0][2] == 8 && dma->G[0][2] == 0);            // dim red at the left
+  CHECK(dma->R[24][2] == 255 && dma->G[24][2] == 0);        // crossfade: red ...
+  CHECK(dma->R[24][34] == 255 && dma->G[24][34] == 128);    // ... orange ...
+  CHECK(dma->R[24][66] == 255 && dma->G[24][66] == 255);    // ... amber ...
+  CHECK(dma->R[24][120] == 63 && dma->G[24][120] == 255);   // ... nearly pure green
+  CHECK(dma->R[7][2] == 0 && dma->G[7][2] == 0);            // grid gap
+  tick(29000); CHECK(testActive); tick(2000); CHECK(!testActive);
+  // colour modes for clock/animations
+  { uint8_t r, g;
+    colourMode = 0; redGain = 100; greenGain = 50; shadeColour(15, r, g); CHECK(r == 255 && g == 127);
+    colourMode = 1; shadeColour(15, r, g); CHECK(r == 255 && g == 255); shadeColour(4, r, g); CHECK(r == 11 && g == 0);
+    colourMode = 2; shadeColour(15, r, g); CHECK(r == 0 && g == 255); shadeColour(1, r, g); CHECK(r == 2 && g == 0);
+    shadeColour(8, r, g); CHECK(r == 40 && g == 43); }
+  { auto bc = base; bc["cmode"] = "1"; post(bc); CHECK(colourMode == 1); bc["cmode"] = "7"; post(bc); CHECK(colourMode == 2); }
+  server.request("GET", "/", "", ""); CHECK(server.lastBody.find("Colour test") != std::string::npos);
+  server.request("GET", "/display", "", ""); CHECK(server.lastBody.find("value=2 selected>Red to amber") != std::string::npos);
+  v12tests();
+  rawtests();
+  familytests();
+  CHECK(String(DEFAULT_UPDATE_URL) == "https://mintysoft2026.github.io/turbodmd/latest.json");
+  prefStrOverride()["updUrl"] = OLD_UPDATE_URL; prefPut().clear(); loadFeatures(); CHECK(updateUrl == DEFAULT_UPDATE_URL);   // old address migrated
+  CHECK(prefPut()["updUrl"] == DEFAULT_UPDATE_URL);   // ... and stored, not just changed in memory (1.2.4 bug)
+  prefStrOverride()["updUrl"] = "https://example.org/x.json"; loadFeatures(); CHECK(updateUrl == "https://example.org/x.json");   // own address kept
+  prefStrOverride().clear();
+  // TD_PAGES=<folder>: write each web page there as HTML, for looking at in a browser (not a test)
+  if (const char* dir = getenv("TD_PAGES")) {
+    server.headers.clear(); server.authOk = true; apMode = false; adminPass = ADMIN_PASS; updAvail = true; updLatest = "2.0.1"; updNotes = "Example notes";
+    const char* pg[][2] = {{"/","home"},{"/display","display"},{"/features","features"},{"/files","files"},{"/wifi","wifi"},{"/updates","updates"},{"/diag","diag"},{"/info","info"}};
+    auto put = [&](const std::string& name, const std::string& body) { FILE* f = fopen((std::string(dir) + "/" + name).c_str(), "wb"); if (f) { fwrite(body.data(), 1, body.size(), f); fclose(f); } };
+    for (auto& x : pg) { server.page("GET", x[0]); put(std::string(x[1]) + ".html", server.lastBody); }
+    server.authOk = false; server.page("GET", "/login"); put("login.html", server.lastBody);
+    server.page("POST", "/login", {{"password","nope"}}); put("login-wrong.html", server.lastBody);
+    apMode = true; server.page("GET", "/setup"); put("setup.html", server.lastBody); apMode = false; server.authOk = true;
+  }
+  std::cout << (fails ? "FAILURES: " : "ALL PASSED ") << fails << "\n";
+  return fails != 0;
+}
