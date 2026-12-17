@@ -140,8 +140,6 @@ const TzZone TZ_ZONES[] = {
 };
 const int TZ_N = sizeof(TZ_ZONES) / sizeof(TZ_ZONES[0]);
 String tzName = "Europe/London";
-const char* tzPosix() { for (int i = 0; i < TZ_N; i++) if (tzName == TZ_ZONES[i].name) return TZ_ZONES[i].posix; return TZ_ZONES[0].posix; }
-void applyTimezone() { configTzTime(tzPosix(), "pool.ntp.org", "time.google.com"); }
 const int W = 128, H = 32;
 const int ROWS = 3, COLS = 15;            // Vestaboard Note
 const int CW = 8, CH = 10;                // cell size in pixels
@@ -178,6 +176,11 @@ bool displayPaused = false;   // Home > Pause display: panel dark until Resume o
 bool infoMono = false;  // (old setting) live info, scoreboard and timer screens in red only
 int  infoColours = 0;   // live info, scoreboard, timer: 0 = same as the clock, 1 = mixed colours, 2 = red only
 bool noteFollow = true; // message letters in the clock colour instead of the spec's amber
+
+// (Functions start here. Arduino puts its list of functions just above the first one, so every
+// constant and type they mention must be declared before this point.)
+const char* tzPosix() { for (int i = 0; i < TZ_N; i++) if (tzName == TZ_ZONES[i].name) return TZ_ZONES[i].posix; return TZ_ZONES[0].posix; }
+void applyTimezone() { configTzTime(tzPosix(), "pool.ntp.org", "time.google.com"); }
 
 void loadSettings() {
   prefs.begin("runboard", true);
