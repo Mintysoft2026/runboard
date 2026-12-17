@@ -1,13 +1,13 @@
-# Runboard: build and setup guide
+# TurboDMD: build and setup guide
 
-> **Building it? Use the beginner PDF instead:** `runboard/build-guide/Runboard-Build-Guide.pdf`. It has the stripboard layout, the track cuts, and the parts actually used (3 × 74AHCT125, a 16-pin box header on the small dotted board that comes with the sockets, and jumper wires to the ESP32). This README is the technical reference.
+> **Building it? Use the beginner PDF instead:** the TurboDMD Build Guide PDF. It has the stripboard layout, the track cuts, and the parts actually used (3 × 74AHCT125, a 16-pin box header on the small dotted board that comes with the sockets, and jumper wires to the ESP32). This README is the technical reference.
 
-The Runboard replaces the Run-DMD controller with an ESP32. It drives your two red/green HUB08 panels and gives you:
+The TurboDMD replaces the Run-DMD controller with an ESP32. It drives your two red/green HUB08 panels and gives you:
 - a **Vestaboard Note** for Mintyserver, built to the shared spec *"Mintyboard display spec: one Vestaboard Note contract for all boards"* (12 Dec 2026), with `vesta_emu.py` (RPI2DMD) as the reference: 3 rows × 15 tiles, the same Local API on port 7000, the same character codes, and the same layout and red/green colours,
 - a **clock** (internet time, switches between GMT and BST automatically) as its normal display,
 - the **original Run-DMD animations** from a microSD card, played at random while the clock is showing, or on request.
 
-When a message arrives the Runboard switches to the Note at once and holds it for **10 minutes** (settable, 0 = always show the Note). Each new message restarts the timer. Then it goes back to the clock. After a reboot it starts on the clock with a blank last message.
+When a message arrives the TurboDMD switches to the Note at once and holds it for **10 minutes** (settable, 0 = always show the Note). Each new message restarts the timer. Then it goes back to the clock. After a reboot it starts on the clock with a blank last message.
 
 The Run-DMD board isn't modified. Unplug its ribbon and power leads and keep it, so you can put it back at any time.
 
@@ -105,25 +105,25 @@ From v1.2.4 the board plays two kinds of card. It works out which one is in the 
 
 ### Ready-made files (no Arduino needed)
 Every release has two files:
-- `runboard-vX.Y-update.bin`: the over-the-air update. Use it with **Updates > Check for updates**, or upload it at `http://runboard.local/update`.
-- `runboard-vX.Y-full-install.bin`: a complete image for a brand-new ESP32. Flash it at address 0x0 with the browser installer. **It wipes the saved settings.**
+- `turbodmd-vX.Y-update.bin`: the over-the-air update. Use it with **Updates > Check for updates**, or upload it at `http://turbodmd.local/update`.
+- `turbodmd-vX.Y-full.bin`: a complete image for a brand-new ESP32. Flash it at address 0x0 with the browser installer. **It wipes the saved settings.**
 
 ### Building it yourself (Arduino IDE)
 1. Board package **esp32 by Espressif** (built and tested with 3.0.7). Libraries from the Library Manager: **ESP32 HUB75 LED MATRIX PANEL DMA Display** (mrcodetastic), **Adafruit GFX Library**, **ArduinoJson** (Benoit Blanchon, v7) and **PubSubClient** (Nick O'Leary).
-2. Keep `roots.h` in the same folder as `Runboard.ino`.
+2. Keep `roots.h` in the same folder as `TurboDMD.ino`.
 3. Tools: Board **ESP32 Dev Module**, **Partition Scheme: Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**, then pick the port and press **Upload**. A USB upload keeps the saved settings and Wi-Fi.
 4. With arduino-cli the board is `esp32:esp32:esp32:PartitionScheme=min_spiffs`.
 
 ### First start
-- If it already knows a Wi-Fi network (from older firmware or an earlier setup), it joins it and shows its version, IP address and runboard.local for 10 seconds.
-- Otherwise the panel says **WIFI SETUP**. Join the Wi-Fi network **Runboard-Setup** from a phone, and the setup page opens by itself (or go to http://192.168.4.1). Choose your Wi-Fi, type its password, and set an admin password (the username is **admin**, and the password starts as `runboard`).
+- If it already knows a Wi-Fi network (from older firmware or an earlier setup), it joins it and shows its version, IP address and turbodmd.local for 10 seconds.
+- Otherwise the panel says **WIFI SETUP**. Join the Wi-Fi network **TurboDMD-Setup** from a phone, and the setup page opens by itself (or go to http://192.168.4.1). Choose your Wi-Fi, type its password, and set an admin password (the username is **admin**, and the password starts as `turbodmd`, and Home shows a warning until you change it).
 - The browser installer can also set the Wi-Fi straight after flashing (Improv Wi-Fi).
 - To change Wi-Fi later, go to **Wi-Fi > Open the setup hotspot**, or hold the ESP32's **BOOT** button for 5 seconds. That forgets the Wi-Fi and opens the hotspot.
 - If the saved Wi-Fi is missing for 3 minutes, the hotspot opens as well, and it closes again once the Wi-Fi is back.
 
 ## Version
 
-The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes up with every release. It shows on the start-up screen and the web pages.
+The firmware version is in `FW_VERSION` near the top of `TurboDMD.ino` and goes up with every release. It shows on the start-up screen and the web pages.
 
 - **1.1**: Colour test button. Colour modes (one colour, Fire, Red to amber to green) with quick picks. 10-second start-up screen.
 - **1.2**: Pinball scorekeeper with high scores. Timers. Live info (weather, news, football, trains, countdown). Home Assistant. Wi-Fi setup hotspot. Check for updates, automatic updates after 30 days, and going back to an earlier version. Needs the Minimal SPIFFS partition scheme.
@@ -131,19 +131,15 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
 - **1.2.2**: Live info, the scoreboard, timers and message letters follow the clock colour by default. On the Features page you can pick *Same as the clock*, *Mixed* or *Red only*, and tick or untick *Message letters in the clock colour*. Warnings (late trains, the last 10 seconds of a timer) stay red.
 - **1.2.3**: Brightness schedule on the Display page. Up to 6 periods, each with a start time, an end time, a brightness % and which days (every day, Mon-Fri or Sat-Sun). 0% switches the panels off, like the Run-DMD's dark time. Periods can cross midnight. Messages and Home Assistant wake a dark screen to 40% for a minute, and timers, games and tests stay visible. There's also a Home Assistant switch for the schedule.
 - **1.2.4**: Plays an original Run-DMD card directly (copied onto a microSD), read-only, as well as TurboDMD `anim` cards. The board detects which kind is in the slot at start-up. The Home page and Diagnostics show the card type and version, and Diagnostics warns if a card has no animations. The update address moves to `mintysoft2026.github.io/turbodmd` (boards on the old `/runboard/` address are switched automatically).
+- **2.0.0**: The first "Family" release, shared with TurboDMD Colour: the same menu (Home, Display, Features, Files, Wi-Fi, Updates, Diagnostics, Info), wording and look. The board is called TurboDMD everywhere (it was Runboard): `turbodmd.local`, the `TurboDMD-Setup` hotspot and `TD-` board IDs. The pinball scorekeeper is removed. Its own sign-in page with a Show button and *Keep me signed in*. Brightness in percent. A Files page that lists the card (read-only). Time zone and network name settings. The TurboDMD logo at start-up. Updates are checked with SHA-256 and must be for TurboDMD. Versions before 2.0.0 were published as "Runboard".
 
-## The web pages (http://runboard.local)
-- **Home**: send a message, start or stop a timer, show live info now, play an animation, and run the test patterns.
-- **Scoreboard** (`/score`, made for a phone):
-  - Pick the machine, the number of players (1 to 4), the number of balls, and initials.
-  - Type each player's score from the machine and tap **Set**. **Next player** moves the "up" marker and counts the balls. **Game over** saves the scores.
-  - The panel shows the scores. The player who is up has their own colour (set in Features) and a `>`.
-  - The final scores stay up for a minute. Players who made the table get a `*`.
-  - Each machine keeps a top-5 high score table on the board.
-  - A message that arrives during a game pops up for 15 seconds.
-  - Tick *Scoreboard page works without the password* in Features to let guests on your Wi-Fi use it. That covers the scoreboard, timer and message boxes on that page only.
+## The web pages (http://turbodmd.local)
+Every page has the same menu: **Home, Display, Features, Files, Wi-Fi, Updates, Diagnostics, Info**. The footer shows the version and the board ID.
+
+- **Signing in**: the board has its own sign-in page. The user name is **admin**. **Show** lets you see what you type, and a wrong password says so. With *Keep me signed in on this device* ticked, that phone or computer is remembered for a year (up to 5 devices). A phone can save the password and fill it in with Face ID or a fingerprint. Changing the password signs every device out. Five wrong tries mean a minute's wait. Programs can still sign in with HTTP Basic.
+- **Home**: send a message, start or stop a timer, show live info now, play an animation, pause or resume the display, and restart the board. It warns while the starting password is still in use and when a new version is available.
 - **Timer**: type `5` (minutes), `4:30` or `1:00:00`, with an optional label. The panel counts down in big digits and flashes TIME'S UP for 30 seconds at the end.
-- **Display**: brightness, the brightness schedule, colours, animations and panel timing.
+- **Display**: brightness (in percent), the brightness schedule, colours, animations and panel timing.
 - **Features**: turn each feature on or off.
   - *Weather*: Open-Meteo, no key needed. Enter your latitude and longitude.
   - *News*: any RSS feed. It starts on BBC News.
@@ -151,18 +147,20 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
   - *Trains*: needs a free key from raildata.org.uk ("Live Departure Board") and a station code.
   - *Countdown*: a name and a date.
   - Live screens show on the clock every few minutes, one at a time.
-  - *Colours*: the live screens, scoreboard and timer follow the clock colour by default, with dimmer headings. You can also choose *Mixed* (amber, orange, green, red) or *Red only*.
-  - *Home Assistant*: enter your MQTT broker (the Mosquitto add-on), username and password. The Runboard appears as a device with a message box, a timer, brightness, colour, display mode, animations, an on/off switch for each feature, and a few sensors.
-- **Wi-Fi**: open the setup hotspot, or change the admin password.
+  - *Colours*: the live screens and timer follow the clock colour by default, with dimmer headings. You can also choose *Mixed* (amber, orange, green, red) or *Red only*.
+  - *Home Assistant*: enter your MQTT broker (the Mosquitto add-on), username and password. The TurboDMD appears as a device with a message box, a timer, brightness, colour, display mode, animations, an on/off switch for each feature, and a few sensors.
+- **Files**: what is on the SD card, with a search box. The board only reads the card and never changes it.
+- **Wi-Fi**: open the setup hotspot, change the admin password, the network name (`turbodmd` to start with) and the time zone.
 - **Diagnostics** (`/diag`):
   - The top of the page lists problems in plain words: no Wi-Fi, weak signal, no internet time, no SD card, last restart was a crash or a power dip, low memory, Home Assistant not connected, live info errors, update errors, no API key.
   - Panel tests run for 30 s each: all red, all green, top/bottom halves, row lines A to D, columns, a moving dot, brightness steps and left/right. Each test says what you should see and which wire to check if you don't (header pin and GPIO).
-  - The full status and the last 40 events can be downloaded, copied, or sent by email with **Send report by email**. That opens the phone's email app addressed to support@mintysoft.com (`SUPPORT_EMAIL` in the code), with the subject "Runboard RB-xxxxxx vX.Y.Z" and the report in the body. The report contains no passwords or keys.
-  - The board ID (RB- plus the last 6 digits of the ESP32's MAC address) is shown on the page.
+  - The full status and the last 40 events can be downloaded, copied, or sent by email with **Send report by email**. That opens the phone's email app addressed to support@mintysoft.com (`SUPPORT_EMAIL` in the code), with the subject "TurboDMD TD-xxxxxx vX.Y.Z" and the report in the body. The report contains no passwords or keys.
+  - The board ID (TD- plus the last 6 digits of the ESP32's MAC address) is shown on the page.
+- **Info**: version, board ID, addresses and where to get help.
 - **Updates**:
   - **Check for updates** reads the update address. It starts on `https://mintysoft2026.github.io/turbodmd/latest.json` and you can change it. (From v1.2.4, a board still set to the old `/runboard/` address is moved to the new one automatically.)
-  - **Install** downloads the new version with a progress bar on the panel.
-  - With *Install updates automatically* ticked (the default), a release installs by itself once its `auto_install_after` date has passed (30 days after release). It installs between 3 and 5 am, and never during a game, a timer or a held message. A release that is on hold never installs by itself.
+  - **Install** downloads the new version with a progress bar on the panel. The download is checked (SHA-256) before the board switches to it, and a file made for a different product is refused.
+  - With *Install updates automatically* ticked (the default), a release installs by itself once its `auto_install_after` date has passed (30 days after release, or sooner once the release has been confirmed as good). It installs between 3 and 5 am, and never during a timer or a held message. A release that is on hold never installs by itself.
   - **Switch back** boots the previous version, which is still in the other app slot, so nothing is downloaded. The board then won't auto-install the version you left.
   - **Or download** installs any earlier release listed on the update site.
   - A new version starts on trial. If it restarts before it has run for a minute with Wi-Fi, or can't get on Wi-Fi within 5 minutes, the ESP32 goes back to the previous version by itself.
@@ -186,13 +184,13 @@ The firmware version is in `FW_VERSION` near the top of `Runboard.ino` and goes 
 ## 7. Connect Mintyserver
 
 In Mintyserver's board list add:
-- host `runboard.local` (or its IP address; set a DHCP reservation in your router as well), port **7000**
+- host `turbodmd.local` (or its IP address; set a DHCP reservation in your router as well), port **7000**
 - the API key you set on the settings page
-- hold minutes 10 (or what you set on the Runboard)
+- hold minutes 10 (or what you set on the TurboDMD)
 
-The name is `runboard.local`, not the spec's suggested `rundmd.local`, because `rundmd.local` is already used by the time-sync add-on for the old clock.
+The name is `turbodmd.local`, not the spec's suggested `rundmd.local`, because `rundmd.local` is already used by the time-sync add-on for the old clock.
 
-The Runboard answers exactly as the spec says (header `X-Vestaboard-Local-Api-Key`):
+The TurboDMD answers exactly as the spec says (header `X-Vestaboard-Local-Api-Key`):
 
 | Request | Reply |
 |---|---|
@@ -204,17 +202,17 @@ The Runboard answers exactly as the spec says (header `X-Vestaboard-Local-Api-Ke
 
 Drawing follows the spec: 8 × 10 pixel tiles (4 spare pixels each side, 1 top and bottom), the same 5 × 7 font as `vesta_emu.py`, colour tiles filling the tile with a 1-pixel gap, blank tiles off, and the red/green column of the colour table (blue = dim green checkerboard, violet = dim red checkerboard). This was checked pixel by pixel against `vesta_emu.py`'s `render()`.
 
-Runboard extras, not part of the spec: `POST /local-api/animation` with `{"name":"MEDIEVAL_MADNESS_012"}` or `{"index":123}` plays an animation. `POST /local-api/text` with plain text shows it as a 3 × 15 message (use `|` for a new line). The settings page has an optional **flap flips** effect for messages sent without a transition; it's off by default so plain messages just appear, as in the spec.
+TurboDMD extras, not part of the spec: `POST /local-api/animation` with `{"name":"MEDIEVAL_MADNESS_012"}` or `{"index":123}` plays an animation. `POST /local-api/text` with plain text shows it as a 3 × 15 message (use `|` for a new line). The settings page has an optional **flap flips** effect for messages sent without a transition; it's off by default so plain messages just appear, as in the spec.
 
 Quick test from a PC (Windows PowerShell: use `curl.exe`):
 
 ```
-curl -X POST http://runboard.local:7000/local-api/message -H "X-Vestaboard-Local-Api-Key: YOUR_KEY" -H "Content-Type: application/json" -d "[[8,5,12,12,15,0,0,0,0,0,0,0,0,0,0],[63,64,65,66,67,68,69,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]"
+curl -X POST http://turbodmd.local:7000/local-api/message -H "X-Vestaboard-Local-Api-Key: YOUR_KEY" -H "Content-Type: application/json" -d "[[8,5,12,12,15,0,0,0,0,0,0,0,0,0,0],[63,64,65,66,67,68,69,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]]"
 ```
 
 ## Stray dots or a fuzzy picture
 
-The settings page has a **Panel timing** section. Saving a change there restarts the Runboard, because the panel driver only reads these at start-up. The defaults are 8 MHz, clock phase ticked and latch blanking 4. Try them in this order:
+The settings page has a **Panel timing** section. Saving a change there restarts the TurboDMD, because the panel driver only reads these at start-up. The defaults are 8 MHz, clock phase ticked and latch blanking 4. Try them in this order:
 1. Raise **Latch blanking** to 8.
 2. Untick **Clock phase**, Save, and compare. (Firmware before 13 Dec 2026 ran at 10 MHz with it unticked, which gave stray dots.) Put it back if that was worse.
 3. Check the wiring: one ground wire is carrying the return current for all 11 signals. Add a second wire from the stripboard ground rail (row R or E) to box header leg **13** or **1**, and keep the CLK wire short and close to a ground wire.
@@ -224,6 +222,7 @@ The library can't go slower than 8 MHz.
 
 ## Not yet verified
 
-- From 1.2, every release is compiled for the ESP32 with arduino-cli (esp32 core 3.0.7) and checked with host tests. The tests cover the message, drawing, scorekeeper, timer, live-info parsers, Home Assistant, Improv, update and rollback logic. Live internet sources (Open-Meteo, BBC RSS, football-data.org, Rail Data) were tested against sample replies, not live calls.
+- **2.0.0 has not run on a real board yet** (no TurboDMD hardware exists at the time of writing). It passes the PC tests only. The start-up logo, the sign-in page on a phone and the new download check are untested on hardware.
+- From 1.2, every release is compiled for the ESP32 with arduino-cli (esp32 core 3.0.7) and checked with host tests. The tests cover the message, drawing, timer, sign-in, web pages, live-info parsers, Home Assistant, Improv, update and rollback logic. Live internet sources (Open-Meteo, BBC RSS, football-data.org, Rail Data) were tested against sample replies, not live calls.
 - Frame timing: the card's duration values are assumed to be milliseconds. If animations run too fast or too slow, change **Animation speed %**.
 - Whether these HUB08 panels need inverted data. The test pattern will show this.

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Runboard firmware installer</title>
+<title>TurboDMD firmware installer</title>
 <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 <style>
   :root { color-scheme: light dark; --accent: #d33; --muted: #888; }
@@ -20,19 +20,20 @@
 </style>
 </head>
 <body>
-<h1>Runboard</h1>
+<h1>TurboDMD</h1>
+<p class="version">by <a href="https://mintysoft.co.uk">Mintysoft.co.uk</a></p>
 <p class="version">Latest firmware: v{{VERSION}} ({{DATE}})</p>
 
 <div class="box">
   <h2>Install over USB (first time)</h2>
   <ol>
     <li>Use <b>Chrome</b> or <b>Edge</b> on a computer (not a phone).</li>
-    <li>Plug the Runboard's ESP32 into the computer with a USB data cable.</li>
+    <li>Plug the TurboDMD's ESP32 into the computer with a USB data cable.</li>
     <li>Click <b>Install</b>, pick the port that appears (often "USB-SERIAL CH340"), then click <b>Connect</b>.</li>
     <li>When it asks, enter your Wi-Fi name and password.</li>
   </ol>
   <esp-web-install-button manifest="manifest.json">
-    <button slot="activate">Install Runboard v{{VERSION}}</button>
+    <button slot="activate">Install TurboDMD v{{VERSION}}</button>
     <span slot="unsupported" class="warn">This browser can't install firmware. Please open this page in Chrome or Edge on a computer.</span>
     <span slot="not-allowed" class="warn">The installer needs a secure (https) page.</span>
   </esp-web-install-button>
@@ -40,16 +41,16 @@
 </div>
 
 <div class="box">
-  <h2>Update a Runboard that's already running</h2>
-  <p>Open <code>http://runboard.local</code>, sign in, and press <b>Check for updates</b>.</p>
-  <p>Or download <b>runboard-v{{VERSION}}-update.bin</b> from the
-    <a href="https://github.com/Mintysoft2026/runboard/releases/latest">latest release</a>
-    and upload it at <code>http://runboard.local/update</code>.</p>
+  <h2>Update a TurboDMD that's already running</h2>
+  <p>Open <code>http://turbodmd.local</code>, sign in, and press <b>Check for updates</b>.</p>
+  <p>Or download <b>turbodmd-v{{VERSION}}-update.bin</b> from the
+    <a href="{{REPO_URL}}/releases/latest">latest release</a>
+    and upload it at <code>http://turbodmd.local/update</code>.</p>
 </div>
 
-<p><a href="https://github.com/Mintysoft2026/runboard/releases">All versions and release notes</a> ·
-   <a href="https://github.com/Mintysoft2026/runboard">Source code and build guide</a></p>
+<p><a href="{{REPO_URL}}/releases">All versions and release notes</a> ·
+   <a href="{{REPO_URL}}">Source code and build guide</a></p>
 
-<footer>Runboard: an ESP32 controller for red/green HUB08 LED panels (clock, messages, animations).</footer>
+<footer>TurboDMD by Mintysoft.co.uk: an ESP32 controller for red/green HUB08 LED panels (clock, messages, animations).</footer>
 </body>
 </html>
