@@ -132,6 +132,7 @@ The firmware version is in `FW_VERSION` near the top of `TurboDMD.ino` and goes 
 - **1.2.3**: Brightness schedule on the Display page. Up to 6 periods, each with a start time, an end time, a brightness % and which days (every day, Mon-Fri or Sat-Sun). 0% switches the panels off, like the Run-DMD's dark time. Periods can cross midnight. Messages and Home Assistant wake a dark screen to 40% for a minute, and timers, games and tests stay visible. There's also a Home Assistant switch for the schedule.
 - **1.2.4**: Plays an original Run-DMD card directly (copied onto a microSD), read-only, as well as TurboDMD `anim` cards. The board detects which kind is in the slot at start-up. The Home page and Diagnostics show the card type and version, and Diagnostics warns if a card has no animations. The update address moves to `mintysoft2026.github.io/turbodmd` (boards on the old `/runboard/` address are switched automatically).
 - **2.0.0**: The first "Family" release, shared with TurboDMD Colour: the same menu (Home, Display, Features, Files, Wi-Fi, Updates, Diagnostics, Info), wording and look. The board is called TurboDMD everywhere (it was Runboard): `turbodmd.local`, the `TurboDMD-Setup` hotspot and `TD-` board IDs. The pinball scorekeeper is removed. Its own sign-in page with a Show button and *Keep me signed in*. Brightness in percent. A Files page that lists the card (read-only). Time zone and network name settings. The TurboDMD logo at start-up. Updates are checked with SHA-256 and must be for TurboDMD. Versions before 2.0.0 were published as "Runboard".
+- **2.1.0**: A progress bar on the Updates page while a new version installs, which follows the board through its restart. Home-screen icons for iPhone and Android phones. Not yet tried on a real board.
 
 ## The web pages (http://turbodmd.local)
 Every page has the same menu: **Home, Display, Features, Files, Wi-Fi, Updates, Diagnostics, Info**. The footer shows the version and the board ID.
@@ -222,7 +223,7 @@ The library can't go slower than 8 MHz.
 
 ## Not yet verified
 
-- **2.0.0 has not run on a real board yet** (no TurboDMD hardware exists at the time of writing). It passes the PC tests only. The start-up logo, the sign-in page on a phone and the new download check are untested on hardware.
+- **2.0.0 and 2.1.0 have not run on a real board yet** (no TurboDMD hardware exists at the time of writing). It passes the PC tests only. The start-up logo, the sign-in page on a phone and the new download check are untested on hardware.
 - From 1.2, every release is compiled for the ESP32 with arduino-cli (esp32 core 3.0.7) and checked with host tests. The tests cover the message, drawing, timer, sign-in, web pages, live-info parsers, Home Assistant, Improv, update and rollback logic. Live internet sources (Open-Meteo, BBC RSS, football-data.org, Rail Data) were tested against sample replies, not live calls.
 - Frame timing: the card's duration values are assumed to be milliseconds. If animations run too fast or too slow, change **Animation speed %**.
 - Whether these HUB08 panels need inverted data. The test pattern will show this.

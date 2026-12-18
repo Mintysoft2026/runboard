@@ -114,7 +114,8 @@ struct WebServer {
   void send_P(int c, const char*, const char* b) { lastCode = c; lastBody = b; }
   void send_P(int c, const char*, const char* b, size_t n) { lastCode = c; lastBody.assign(b, n); }
   void collectHeaders(const char**, int) {}
-  void begin() {} void handleClient() {}
+  std::function<void()> onHandle;   // test hook: stands in for a browser asking for something while the board is busy
+  void begin() {} void handleClient() { if (onHandle) { auto f = onHandle; f(); } }
   void request(const char* method, const char* path, const std::string& body, const std::string& key) {
     args.clear(); headers.clear(); args["plain"] = body; if (key.size()) headers["X-Vestaboard-Local-Api-Key"] = key;
     auto it = routes.find(std::string(method) + " " + path); if (it != routes.end()) it->second(); else nf();

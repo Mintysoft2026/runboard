@@ -59,6 +59,7 @@
 #include "roots.h"
 #include "family_css.h"   // the page style shared with TurboDMD Colour (made by tools/make_assets.py)
 #include "logo.h"         // the logo for the web pages and for the panel (made by tools/make_assets.py)
+#include "icons.h"        // the home-screen icons for phones (made by tools/make_assets.py)
 
 // ======================= EDIT THESE (optional) ================
 // Wi-Fi is set up on the board itself: the "TurboDMD-Setup" hotspot or the browser
@@ -112,7 +113,9 @@ const char* ADMIN_PASS = "turbodmd";   // the starting password: the Home page n
 //         page style as TurboDMD Colour, logo, Files and Info pages, own sign-in page, scorekeeper removed,
 //         updates checked for the right product and by SHA-256. The settings store is still called
 //         "runboard" and the Home Assistant ids still start runboard_ so nothing saved is lost.
-#define FW_VERSION "2.0.0"
+// 2.1.0 = progress bar on the web page while an update installs, home-screen icons for phones
+//         (TurboDMD Colour 2.1.0 also gets the MQTT data feed; that comes here in a later version).
+#define FW_VERSION "2.1.0"
 #define PRODUCT "turbodmd"            // the update feed must carry this name (or none), so a TurboDMD Colour package is refused
 #define PRODUCT_NAME "TurboDMD"
 #define DEFAULT_HOSTNAME "turbodmd"   // turbodmd.local (TurboDMD Colour is turbodmd-colour.local)
@@ -1841,6 +1844,14 @@ void drawProgress(int pct, const char* msg) {
   present(true, true);
 }
 bool installPending = false; unsigned long installAt = 0;
+// For the web page's progress bar. While "installing" is true the download loop lets the web
+// server answer between percent steps, so the page can ask how far it has got (/api/update).
+bool installing = false; int installPct = 0; const char* installStep = "";
+void noteProgress(int pct, const char* step) {
+  installPct = pct; installStep = step;
+  drawProgress(pct, step);
+  if (installing) server.handleClient();
+}
 bool installFrom(const String& bin, const String& md5, const String& sha);
 bool installUpdate() { return installFrom(updBin, updMd5, updSha); }
 // Downloads a firmware file into the spare slot. It is only made the one to start from if it
@@ -1849,7 +1860,8 @@ bool installFrom(const String& bin, const String& md5, const String& sha) {
   updErr = "";
   if (!bin.length()) { updErr = "check for updates first"; return false; }
   stopAnimation(); testActive = true; testUntil = millis() + 600000UL;
-  drawProgress(0, "UPDATING...");
+  installing = true;
+  noteProgress(0, "UPDATING...");
   bool done = false;
   int code = httpGet(bin, [&](HTTPClient& h) {
     int size = h.getSize();
@@ -1865,7 +1877,7 @@ bool installFrom(const String& bin, const String& md5, const String& sha) {
       idleSince = millis();
       if (Update.write(chunk, n) != n) { updErr = String("update failed: ") + Update.errorString(); Update.abort(); return; }
       sum.update(chunk, n); got += n;
-      if (size > 0) { int pct = (int)((uint64_t)got * 100 / (uint64_t)size); if (pct != lastPct) { lastPct = pct; drawProgress(pct, "UPDATING..."); } }
+      if (size > 0) { int pct = (int)((uint64_t)got * 100 / (uint64_t)size); if (pct != lastPct) { lastPct = pct; noteProgress(pct, "UPDATING..."); } }
     }
     if (size > 0 && got != (size_t)size) { updErr = "the download was cut short"; Update.abort(); return; }
     if (sha.length() == 64) {
@@ -1877,8 +1889,9 @@ bool installFrom(const String& bin, const String& md5, const String& sha) {
   }, nullptr, "", updateVerify);
   if (code != 200 && !updErr.length()) updErr = "download failed: " + httpErr(code);
   logEvent(done ? "Update downloaded from " + bin : "Update failed: " + updErr);
-  if (!done) { testActive = false; showCurrent(); return false; }
-  drawProgress(100, "RESTARTING");
+  if (!done) { installing = false; testActive = false; showCurrent(); return false; }
+  noteProgress(100, "RESTARTING");
+  installing = false;
   return true;
 }
 // Days until the manifest's "auto_install_after" date (0 or less = due), 9999 if none (on hold)
@@ -2330,7 +2343,9 @@ const NavItem NAV[] = {{"/", "Home"}, {"/display", "Display"}, {"/features", "Fe
 
 String pageHead(const char* title, const char* active = "", bool menu = true, const String& extraHead = "") {
   String h = F("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-               "<meta name=theme-color content='#08090c'><link rel=stylesheet href=/family.css><style>:root{--accent:#ffb300}</style>");
+               "<meta name=theme-color content='#08090c'><meta name=apple-mobile-web-app-capable content=yes>"
+               "<link rel=apple-touch-icon href=/apple-touch-icon.png><link rel=icon type=image/png sizes=192x192 href=/icon-192.png>"
+               "<link rel=manifest href=/manifest.webmanifest><link rel=stylesheet href=/family.css><style>:root{--accent:#ffb300}</style>");
   h += extraHead;
   h += "<title>" + String(title) + " &middot; " PRODUCT_NAME "</title></head><body><header><a class=brand href=/><img src=/logo.png alt='" PRODUCT_NAME "'></a>";
   if (menu) {
@@ -2445,6 +2460,8 @@ bool sessionOk() {
 }
 // Every page but the sign-in page, the style, the logo and (while the hotspot is open) setup calls this first
 bool adminOk() {
+  // While an update downloads, only the progress bar is answered: a full page now could run the board out of memory.
+  if (installing) { server.send(503, "text/plain", "The board is installing an update. Try again in a minute."); return false; }
   if (sessionOk()) return true;
   if (server.authenticate(ADMIN_USER, adminPass.c_str())) return true;
   // A person opening a page goes to the sign-in page. A form sent after the pass ran out, or a
@@ -2498,6 +2515,48 @@ void handleLogout() {
 // ---------------- style and logo (no password: the sign-in and setup pages need them) ----------------
 void handleCss() { server.sendHeader("Cache-Control", "max-age=3600"); server.send_P(200, "text/css", FAMILY_CSS); }
 void handleLogoPng() { server.sendHeader("Cache-Control", "max-age=86400"); server.send_P(200, "image/png", (const char*)LOGO_PNG, LOGO_PNG_LEN); }
+// Home-screen icons: a phone asks for these without signing in
+void handleIcon180() { server.sendHeader("Cache-Control", "max-age=86400"); server.send_P(200, "image/png", (const char*)ICON180_PNG, ICON180_PNG_LEN); }
+void handleIcon192() { server.sendHeader("Cache-Control", "max-age=86400"); server.send_P(200, "image/png", (const char*)ICON192_PNG, ICON192_PNG_LEN); }
+void handleManifest() {
+  server.sendHeader("Cache-Control", "max-age=3600");
+  server.send(200, "application/manifest+json", F("{\"name\":\"" PRODUCT_NAME "\",\"short_name\":\"" PRODUCT_NAME "\",\"start_url\":\"/\",\"scope\":\"/\","
+    "\"display\":\"standalone\",\"background_color\":\"#000000\",\"theme_color\":\"#08090c\","
+    "\"icons\":[{\"src\":\"/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\"}]}"));
+}
+// How far an install has got, for the progress bar on the web page (answered even while it downloads)
+void handleApiUpdate() {
+  if (!sessionOk() && !server.authenticate(ADMIN_USER, adminPass.c_str())) { server.send(401, "application/json", "{\"error\":\"not signed in\"}"); return; }
+  bool busy = installing || installPending;
+  JsonDocument d;
+  d["version"] = FW_VERSION; d["busy"] = busy;
+  if (installing) d["pct"] = installPct; else d["pct"] = nullptr;
+  d["step"] = installing ? installStep : "";
+  d["error"] = busy ? String("") : updErr;
+  String out; serializeJson(d, out);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", out);
+}
+// The page shown while a version installs: a bar that follows the board through its restart
+void sendInstalling(const String& version) {
+  String v;                                     // goes into the page's script, so letters, digits, dots and dashes only
+  for (size_t i = 0; i < version.length() && v.length() < 20; i++) { char ch = version[i]; if (isalnum((unsigned char)ch) || ch == '.' || ch == '-') v += ch; }
+  String b = "<p id=ust>Installing version " + v + "...</p><progress id=ubar max=100 value=0 style='width:100%;height:1.6em'></progress>"
+    "<p><small id=uhint>The panel shows the same progress. The board restarts by itself when the new version is in place, and this page then says so. Leave it open.</small></p>"
+    "<noscript><p>Open the <a href=/updates>Updates page</a> again in a minute.</p></noscript>"
+    "<script>(function(){var from='" FW_VERSION "',v='" + v + "',st=document.getElementById('ust'),bar=document.getElementById('ubar'),gone=false,stop=false;"
+    "function end(t,c){stop=true;st.textContent=t;st.className=c;bar.value=100;setTimeout(function(){location='/updates'},4000)}"
+    "function tick(){if(stop)return;"
+    "fetch('/api/update',{cache:'no-store'}).then(function(r){if(r.status==401){location='/updates';stop=true;throw 0}if(!r.ok)throw 1;return r.json()}).then(function(d){"
+    "if(d.version!=from)return end('Version '+d.version+' is installed and running.','ok');"
+    "if(gone&&!d.busy)return end('The board restarted and is still on version '+d.version+'. The Updates page says why.','bad-t');"
+    "if(d.busy){if(d.pct!=null)bar.value=d.pct;st.textContent=d.step=='RESTARTING'?'Restarting...':'Downloading version '+v+': '+(d.pct||0)+'%'}"
+    "else if(d.error){stop=true;st.textContent='The update did not install: '+d.error;st.className='bad-t';bar.value=0;"
+    "document.getElementById('uhint').innerHTML='Nothing has changed on the board. <a href=/updates>Back to Updates</a>'}"
+    "}).catch(function(e){if(stop||e===1)return;gone=true;bar.removeAttribute('value');st.textContent='Restarting. This takes about half a minute...'})}"
+    "setInterval(tick,1000);tick()})()</script>";
+  server.send(200, "text/html", pageHead("Installing", "/updates", !apMode) + b + pageFoot(!apMode));
+}
 
 // ---------------- Home ----------------
 String homeMsg; bool homeMsgBad = false;
@@ -2989,13 +3048,13 @@ void handleUpdatesDo() {
     }
   } else if (a == "older") {
     for (auto& r : previousReleases) if (r.version == server.arg("ver")) {
-      sendMsg("Installing", "<p>Installing version " + esc(r.version) + ". Watch the panel for the progress bar; the board restarts by itself. This page reloads in a minute.</p>", 60, "/updates");
+      sendInstalling(r.version);
       pendingBin = r.bin; pendingMd5 = r.md5; pendingSha = r.sha; if (updAvail) setSkipVer(updLatest);
       installPending = true; installAt = millis() + 500; return;
     }
   }
   else if (a == "install" && updAvail) {
-    sendMsg("Installing", "<p>Installing version " + esc(updLatest) + ". Watch the panel for the progress bar; the board restarts by itself. This page reloads in a minute.</p>", 60, "/updates");
+    sendInstalling(updLatest);
     pendingBin = updBin; pendingMd5 = updMd5; pendingSha = updSha; if (skipVer == updLatest) setSkipVer("");
     installPending = true; installAt = millis() + 500; return;
   }
@@ -3122,6 +3181,11 @@ void setup() {
   server.collectHeaders(webHdrs, 1);
   server.on("/family.css", HTTP_GET, handleCss);
   server.on("/logo.png", HTTP_GET, handleLogoPng);
+  server.on("/apple-touch-icon.png", HTTP_GET, handleIcon180);
+  server.on("/apple-touch-icon-precomposed.png", HTTP_GET, handleIcon180);
+  server.on("/icon-192.png", HTTP_GET, handleIcon192);
+  server.on("/manifest.webmanifest", HTTP_GET, handleManifest);
+  server.on("/api/update", HTTP_GET, handleApiUpdate);
   server.on("/login", HTTP_GET, handleLoginPage);
   server.on("/login", HTTP_POST, handleLoginDo);
   server.on("/logout", HTTP_POST, handleLogout);

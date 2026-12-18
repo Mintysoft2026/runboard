@@ -4,8 +4,10 @@
   firmware/TurboDMD/family.css            -> family_css.h   (the shared TurboDMD Family page style)
   firmware/TurboDMD/assets/logo-480x120.png  -> logo.h         (the logo at the top of every web page)
   firmware/TurboDMD/assets/splash-128x32.png -> logo.h         (the logo on the LED panel at start-up)
+  firmware/TurboDMD/assets/icon-180.png      -> icons.h        (home-screen icon, iPhone)
+  firmware/TurboDMD/assets/icon-192.png      -> icons.h        (home-screen icon, Android)
 
-Run it from the top of the repository after changing any of those three files:
+Run it from the top of the repository after changing any of those files:
 
   python3 tools/make_assets.py          writes the .h files
   python3 tools/make_assets.py --check  exits 1 if a .h file is out of date (used by the tests)
@@ -62,6 +64,17 @@ def logo_h():
             "const uint8_t LOGO_PANEL[4096] PROGMEM = {\n%s\n};\n" % (len(png), c_bytes(png), c_bytes(splash)))
 
 
+def icons_h():
+    out = "// Made by tools/make_assets.py from assets/icon-180.png and assets/icon-192.png.\n// Do not edit by hand.\n"
+    for size in (180, 192):
+        path = os.path.join(SKETCH, "assets", "icon-%d.png" % size)
+        assert Image.open(path).size == (size, size), "icon-%d.png must be exactly %d x %d" % (size, size, size)
+        png = open(path, "rb").read()
+        out += ("const unsigned int ICON%d_PNG_LEN = %d;\nconst uint8_t ICON%d_PNG[] PROGMEM = {\n%s\n};\n"
+                % (size, len(png), size, c_bytes(png)))
+    return out
+
+
 # family.css is shared with TurboDMD Colour and must be the same file, byte for byte, in both
 # repositories. When it changes, change it in both and put the new SHA-256 here and in
 # turbodmd-colour/tests/test_family.py.
@@ -78,7 +91,7 @@ def main():
         bad = 1
     else:
         print("family.css: same as the shared family file")
-    for name, make in (("family_css.h", family_css_h), ("logo.h", logo_h)):
+    for name, make in (("family_css.h", family_css_h), ("logo.h", logo_h), ("icons.h", icons_h)):
         path = os.path.join(SKETCH, name)
         want = make()
         have = open(path).read() if os.path.exists(path) else ""
