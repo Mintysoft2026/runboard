@@ -78,7 +78,7 @@ def icons_h():
 # family.css is shared with TurboDMD Colour and must be the same file, byte for byte, in both
 # repositories. When it changes, change it in both and put the new SHA-256 here and in
 # turbodmd-colour/tests/test_family.py.
-FAMILY_CSS_SHA256 = "1c4ac405468b937c5c7c38cf22283406a722609c6f2f5868b85cd6422a91f459"
+FAMILY_CSS_SHA256 = "98058d3cc472f38f60812ea23e1d558551a5ba04c689a144504b844abe8802eb"
 
 
 def main():
