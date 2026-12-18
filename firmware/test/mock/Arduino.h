@@ -114,7 +114,8 @@ struct WebServer {
   void send_P(int c, const char*, const char* b) { lastCode = c; lastBody = b; }
   void send_P(int c, const char*, const char* b, size_t n) { lastCode = c; lastBody.assign(b, n); }
   void collectHeaders(const char**, int) {}
-  void begin() {} void handleClient() {}
+  std::function<void()> onHandle;   // test hook: stands in for a browser asking for something while the board is busy
+  void begin() {} void handleClient() { if (onHandle) { auto f = onHandle; f(); } }
   void request(const char* method, const char* path, const std::string& body, const std::string& key) {
     args.clear(); headers.clear(); args["plain"] = body; if (key.size()) headers["X-Vestaboard-Local-Api-Key"] = key;
     auto it = routes.find(std::string(method) + " " + path); if (it != routes.end()) it->second(); else nf();
@@ -171,7 +172,7 @@ struct PubSubClient {
   bool connect(const char*, const char*, int, bool, const char*) { conn = true; return true; }
   bool connect(const char*, const char*, const char*, const char*, int, bool, const char*) { conn = true; return true; }
   bool connected() { return conn; } void disconnect() { conn = false; } bool loop() { return true; } int state() { return 0; }
-  bool subscribe(const char*) { return true; }
+  std::vector<std::string> subs; bool subscribe(const char* t) { subs.push_back(t); return true; }
   bool publish(const char* t, const char* p, bool = false) { pub[t] = p; return true; }
   void inject(const std::string& t, const std::string& p) { std::string tt = t; cb((char*)tt.c_str(), (uint8_t*)p.data(), p.size()); }
 };
