@@ -389,6 +389,74 @@ void familytests() {
     CHECK(!installFrom(updBin, updMd5, updSha) && !installing);
     server.page("GET", "/api/update"); CHECK(has(server.lastBody, "\"busy\":false") && has(server.lastBody, "\"error\":\"download failed"));
     g_web[updateUrl.s] = {404, ""}; updAvail = false; updLatest = ""; updErr = ""; updBin = ""; previousReleases.clear(); }
+  // --- 2.1.0: the data feed (shared-contract.md v0.3): pieces over MQTT as a live info page ---
+  { const std::string P = "mintyserver/feed/turbodmd/";
+    auto piece = [](const std::string& extra) { return std::string("{\"label\":\"LEXUS BATTERY\",\"short\":\"LEX\",\"text\":\"67%\",\"value\":67,\"unit\":\"%\",\"level\":\"ok\",\"order\":10") + extra + "}"; };
+    long now = (long)time(nullptr);
+    server.authOk = true; exitNote(); endInfo(); testActive = false; infoEveryMin = 0; infoSecs = 5;
+    featWeather = featNews = featFootball = featTrains = featCountdown = false;
+    CHECK(feedPrefix == "mintyserver/feed/turbodmd" && !featFeed);                    // off until the owner turns it on
+    featMqtt = true; mqtt.disconnect(); mqtt.subs.clear(); mqttRetryAt = 0; tick(100);
+    CHECK(mqtt.connected() && std::count(mqtt.subs.begin(), mqtt.subs.end(), "mintyserver/feed/turbodmd/+") == 0);
+    { JsonDocument c; deserializeJson(c, mqtt.pub["runboard/a3a4a5/capabilities"]);
+      CHECK(String(c["product"].as<const char*>()) == "turbodmd" && c["feed"] == 1 && c["feed_on"] == false && String(c["colours"].as<const char*>()) == "rg" && c["scroll"] == false && c["bars"] == true && c["max_pieces"] == 24 && c["cols"] == 15); }
+    mqtt.inject(P + "x", piece("")); CHECK(feedPieces.empty());                       // feed off: nothing is taken
+    // turning it on (the Features page) subscribes and says so
+    std::map<std::string, std::string> form = {{"fFeed","1"},{"fMqtt","1"},{"feedPfx"," mintyserver/feed/turbodmd/ "},{"mqHost","broker"},{"mqPort","1883"},{"icol","0"},{"ievery","0"},{"isecs","5"}};
+    server.page("POST", "/features", form); mqtt.subs.clear(); tick(100);
+    CHECK(featFeed && feedPrefix == "mintyserver/feed/turbodmd" && mqtt.connected() && std::count(mqtt.subs.begin(), mqtt.subs.end(), "mintyserver/feed/turbodmd/+") == 1 && std::count(mqtt.subs.begin(), mqtt.subs.end(), "mintyserver/status") == 1);
+    CHECK(has(mqtt.pub["runboard/a3a4a5/capabilities"], "\"feed_on\":true") && mqtt.pub.count("homeassistant/switch/runboard_a3a4a5/f_feed/config") && has(mqtt.pub["runboard/a3a4a5/state"], "\"f_feed\":\"ON\""));
+    server.page("GET", "/features"); CHECK(has(server.lastBody, "Data feed") && has(server.lastBody, "name=feedPfx") && has(server.lastBody, "Connect to the MQTT broker"));
+    // the contract's own example
+    mqtt.inject(P + "lexus.battery", "{\"id\":\"lexus.battery\",\"label\":\"LEXUS BATTERY\",\"short\":\"LEX\",\"text\":\"67%\",\"value\":67,\"unit\":\"%\",\"level\":\"ok\",\"order\":10,\"min\":0,\"max\":100,\"ts\":1797540000,\"stale_after_s\":28800}");
+    CHECK(feedPieces.size() == 1 && feedPieces[0].label == "LEXUS BATTERY" && feedPieces[0].shortName == "LEX" && feedPieces[0].text == "67%" && feedPieces[0].level == 1 && feedPieces[0].order == 10 && feedPieces[0].bar == 67 && feedPieces[0].staleAfter == 28800);
+    CHECK(!noteMode && boardText() != "67%");                                         // never a message, no hold time
+    // order, update in place, removal by an empty message, other topics left alone
+    mqtt.inject(P + "z", "{\"text\":\"Z\",\"order\":1}"); mqtt.inject(P + "m", "{\"text\":\"x\"}");
+    mqtt.inject(P + "lexus.battery", "{\"label\":\"LEXUS BATTERY\",\"text\":\"70%\",\"order\":10}");
+    CHECK(feedPieces.size() == 3 && feedPieces[0].id == "z" && feedPieces[1].id == "lexus.battery" && feedPieces[1].text == "70%" && feedPieces[1].bar == -1 && feedPieces[2].id == "m" && feedPieces[2].text == "X");
+    mqtt.inject(P + "z", ""); CHECK(feedPieces.size() == 2);
+    mqtt.inject(P + "a/b", piece("")); mqtt.inject("mintyserver/feed/turbodmd_colour/q", piece("")); mqtt.inject(P + "bad", "not json"); mqtt.inject(P + "big", piece(",\"pad\":\"" + std::string(300, 'x') + "\""));
+    CHECK(feedPieces.size() == 2 && feedIgnored == 2);
+    // text is limited, other characters are blanks, a percentage needs no range, a range gives a bar
+    feedClear(); feedActive = "mintyserver/feed/turbodmd";
+    mqtt.inject(P + "t", "{\"text\":\"12\xC2\xB0" "c outside and far too long\",\"label\":\"living room temperature\",\"short\":\"LIVING\",\"value\":2.5,\"unit\":\"KW\",\"min\":0,\"max\":5}");
+    CHECK(feedPieces[0].text == "12 C OUTSIDE AN" && feedPieces[0].label == "LIVING ROOM TEM" && feedPieces[0].shortName == "LIVI" && feedPieces[0].bar == 50);
+    mqtt.inject(P + "u", "{\"text\":null,\"value\":null}"); CHECK(feedPieces.size() == 2 && feedPieces[1].text == "--" && feedPieces[1].bar == -1 && feedPieces[1].label == "U");
+    mqtt.inject(P + "v", "{\"text\":\"4C\",\"value\":4,\"unit\":\"C\"}"); CHECK(feedPieces[2].bar == -1);
+    // at most 24, but pieces already held still update
+    feedClear(); for (int i = 0; i < 30; i++) { char id[8]; snprintf(id, sizeof(id), "p%02d", i); mqtt.inject(P + id, piece(",\"order\":" + std::to_string(i))); }
+    CHECK(feedPieces.size() == 24); mqtt.inject(P + "p03", "{\"text\":\"NEW\",\"order\":3}"); CHECK(feedPieces.size() == 24 && feedPieces[3].text == "NEW");
+    // stale: only from the piece's own limit, or while Mintyserver says it is offline
+    feedClear();
+    mqtt.inject(P + "old", piece(",\"ts\":" + std::to_string(now - 7 * 3600) + ",\"stale_after_s\":28800"));
+    mqtt.inject(P + "older", piece(",\"order\":11,\"ts\":" + std::to_string(now - 9 * 3600) + ",\"stale_after_s\":28800"));
+    mqtt.inject(P + "nolimit", piece(",\"order\":12,\"ts\":1000"));
+    CHECK(!feedStale(feedPieces[0]) && feedStale(feedPieces[1]) && !feedStale(feedPieces[2]) && feedServer == -1);
+    mqtt.inject("mintyserver/status", "offline"); CHECK(feedStale(feedPieces[0]) && has(feedStatus().s, "Mintyserver offline"));
+    mqtt.inject("mintyserver/status", "online"); CHECK(!feedStale(feedPieces[0]) && has(feedStatus().s, "3 pieces (1 stale) on mintyserver/feed/turbodmd, Mintyserver online"));
+    server.page("GET", "/diag.txt"); CHECK(has(server.lastBody, "Data feed: 3 pieces (1 stale)"));
+    // the page: three to a page, name left, reading right in the level's colour, stale dimmer, a bar under a range
+    feedClear(); colourMode = 0; redGain = 100; greenGain = 0; infoColours = 0;
+    mqtt.inject(P + "a", "{\"label\":\"LEXUS BATTERY\",\"short\":\"LEX\",\"text\":\"50%\",\"value\":50,\"unit\":\"%\",\"level\":\"ok\",\"order\":1}");
+    mqtt.inject(P + "b", "{\"label\":\"POWERWALL\",\"text\":\"12%\",\"level\":\"alert\",\"order\":2}");
+    mqtt.inject(P + "c", "{\"label\":\"FIAT BATTERY\",\"text\":\"40%\",\"value\":40,\"unit\":\"%\",\"level\":\"warn\",\"order\":3,\"ts\":" + std::to_string(now - 9 * 3600) + ",\"stale_after_s\":28800}");
+    mqtt.inject(P + "d", "{\"label\":\"OUTSIDE\",\"text\":\"4C\",\"order\":4}");
+    CHECK(infoAvailable(IP_FEED) && feedPages() == 2);
+    showInfoNow(); CHECK(infoPage == IP_FEED && showingText() == "data feed" && !noteMode);
+    auto px = [&](int x, int y) { return std::make_pair((int)dma->R[y][x], (int)dma->G[y][x]); };
+    CHECK(px(127, 0) == std::make_pair(0, 255) && px(0, 0).first > 0 && px(0, 0).second == 0);      // row 1: green reading, name in the clock colour
+    CHECK(px(0, 8) == std::make_pair(0, 255) && px(63, 9) == std::make_pair(0, 255) && px(64, 8) == std::make_pair(0, 56) && px(127, 9) == std::make_pair(0, 56));   // its bar: half full
+    CHECK(px(127, 11) == std::make_pair(255, 0) && px(0, 19) == std::make_pair(0, 0));               // row 2: red, no bar
+    CHECK(px(127, 22) == std::make_pair(89, 52) && px(0, 30) == std::make_pair(89, 52) && px(127, 31) == std::make_pair(19, 11));   // row 3: stale amber is dimmer, and so is its bar
+    tick(5200); CHECK(infoPage == IP_FEED && px(127, 12).first > 0 && px(127, 0) == std::make_pair(0, 0));   // page 2: one piece, centred
+    tick(5200); CHECK(infoPage < 0);                                                  // both pages shown, back to the clock
+    infoColours = 2; infoPage = IP_FEED; infoStart = millis(); drawFeed(); CHECK(px(127, 0) == std::make_pair(255, 0)); infoColours = 0; endInfo();   // "Red only" stays red
+    // Home Assistant's switch turns it off, and the pieces go
+    mqtt.inject("runboard/a3a4a5/feature/feed/set", "OFF"); mqtt.subs.clear(); tick(100);
+    CHECK(!featFeed && feedPieces.empty() && !infoAvailable(IP_FEED) && mqtt.subs.size() == 2 && has(feedStatus().s, "off"));
+    server.page("POST", "/features", {{"fFeed","1"},{"feedPfx","bad/#"},{"mqHost","broker"},{"mqPort","1883"}}); CHECK(feedPrefix == "mintyserver/feed/turbodmd" && has(feedStatus().s, "MQTT connection is switched off"));
+    featFeed = false; featMqtt = false; saveFeatures(); tick(100); feedIgnored = 0; redGain = 100; greenGain = 0; }
   // --- signing in: own page, wrong password said plainly, "keep me signed in", sign out ---
   { server.authOk = false; adminPass = "open sesame"; forgetSessions(); loginFails = 0; loginLockUntil = 0;
     for (auto p : PAGES) { server.headers.clear(); server.page("GET", p); CHECK(server.lastCode == 303 && server.sent["Location"] == "/login"); }

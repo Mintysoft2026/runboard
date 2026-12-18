@@ -172,7 +172,7 @@ struct PubSubClient {
   bool connect(const char*, const char*, int, bool, const char*) { conn = true; return true; }
   bool connect(const char*, const char*, const char*, const char*, int, bool, const char*) { conn = true; return true; }
   bool connected() { return conn; } void disconnect() { conn = false; } bool loop() { return true; } int state() { return 0; }
-  bool subscribe(const char*) { return true; }
+  std::vector<std::string> subs; bool subscribe(const char* t) { subs.push_back(t); return true; }
   bool publish(const char* t, const char* p, bool = false) { pub[t] = p; return true; }
   void inject(const std::string& t, const std::string& p) { std::string tt = t; cb((char*)tt.c_str(), (uint8_t*)p.data(), p.size()); }
 };
