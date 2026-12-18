@@ -126,6 +126,15 @@ struct RdEntry { uint16_t index; bool enabled; uint8_t frames, steps; uint32_t s
 
 String hostName = DEFAULT_HOSTNAME;      // name on the network, changed on the Wi-Fi page
 // Time zones offered on the Wi-Fi page (same names as TurboDMD Colour) and their clock-change rules
+// One piece of the data feed (see "data feed" further down). It is defined here, before the first
+// function, because the Arduino builder lists every function at that point and they must know the type.
+struct FeedPiece {
+  String id, label, shortName, text;
+  uint8_t level;            // 0 none, 1 ok, 2 warn, 3 alert
+  long order;
+  int bar;                  // 0..100 = how full the bar is, -1 = no bar
+  double ts, staleAfter;    // time of the reading (Unix seconds) and its limit; 0 = not given
+};
 struct TzZone { const char* name; const char* label; const char* posix; };
 const TzZone TZ_ZONES[] = {
   {"Europe/London",       "UK (London)",                 "GMT0BST,M3.5.0/1,M10.5.0"},
@@ -1399,13 +1408,7 @@ int newsIdx = 0, newsShown = 0;
 const int FEED_MAX = 24;
 const unsigned FEED_MAX_BYTES = 300;
 const char* FEED_STATUS_TOPIC = "mintyserver/status";
-struct FeedPiece {
-  String id, label, shortName, text;
-  uint8_t level;            // 0 none, 1 ok, 2 warn, 3 alert
-  long order;
-  int bar;                  // 0..100 = how full the bar is, -1 = no bar
-  double ts, staleAfter;    // time of the reading (Unix seconds) and its limit; 0 = not given
-};
+// (struct FeedPiece is near the top of the file, with the other types the Arduino builder must see first)
 std::vector<FeedPiece> feedPieces;       // kept in display order
 int feedServer = -1;                     // -1 never said, 1 online, 0 offline
 unsigned feedIgnored = 0;
