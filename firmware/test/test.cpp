@@ -136,13 +136,13 @@ void v12tests() {
   server.args = {}; server.routes["GET /updates"](); CHECK(server.lastBody.find("version <b>2.2.0</b>") != std::string::npos);
   server.args = {}; server.routes["GET /wifi"](); CHECK(server.lastBody.find("BOOT") != std::string::npos);
   // colours follow the clock: green clock -> green info screens and message letters
-  { colourMode = 0; redGain = 0; greenGain = 100; infoColours = 0; noteFollow = true; featWeather = true; wx.ok = true;
+  { alwaysClock = false; colourMode = 0; redGain = 0; greenGain = 100; infoColours = 0; noteFollow = true; featWeather = true; wx.ok = true;
     infoPage = IP_WEATHER; drawInfo();
     int red = 0, green = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) { if (dma->R[y][x]) red++; if (dma->G[y][x]) green++; }
     CHECK(green > 50 && red == 0);
     infoColours = 1; drawInfo(); red = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) if (dma->R[y][x]) red++; CHECK(red > 0);
     infoColours = 2; drawInfo(); green = 0; for (int y = 0; y < 32; y++) for (int x = 0; x < 128; x++) if (dma->G[y][x]) green++; CHECK(green == 0);
-    infoColours = 0; endInfo();
+    infoColours = 0; endInfo(); alwaysClock = true;
     uint8_t r = 9, g = 9; clockColour(true, r, g); CHECK(r == 0 && g == 255);
     r = 0; g = 0; infoColour(P_RED, r = 255, g = 0); CHECK(r == 255 && g == 0);
     req("POST", "/local-api/text", "HI");
@@ -442,6 +442,7 @@ void familytests() {
     mqtt.inject(P + "c", "{\"label\":\"FIAT BATTERY\",\"text\":\"40%\",\"value\":40,\"unit\":\"%\",\"level\":\"warn\",\"order\":3,\"ts\":" + std::to_string(now - 9 * 3600) + ",\"stale_after_s\":28800}");
     mqtt.inject(P + "d", "{\"label\":\"OUTSIDE\",\"text\":\"4C\",\"order\":4}");
     CHECK(infoAvailable(IP_FEED) && feedPages() == 2);
+    alwaysClock = false;
     showInfoNow(); CHECK(infoPage == IP_FEED && showingText() == "data feed" && !noteMode);
     auto px = [&](int x, int y) { return std::make_pair((int)dma->R[y][x], (int)dma->G[y][x]); };
     CHECK(px(127, 0) == std::make_pair(0, 255) && px(0, 0).first > 0 && px(0, 0).second == 0);      // row 1: green reading, name in the clock colour
@@ -451,6 +452,29 @@ void familytests() {
     tick(5200); CHECK(infoPage == IP_FEED && px(127, 12).first > 0 && px(127, 0) == std::make_pair(0, 0));   // page 2: one piece, centred
     tick(5200); CHECK(infoPage < 0);                                                  // both pages shown, back to the clock
     infoColours = 2; infoPage = IP_FEED; infoStart = millis(); drawFeed(); CHECK(px(127, 0) == std::make_pair(255, 0)); infoColours = 0; endInfo();   // "Red only" stays red
+    // 2.2.0: the small clock at the top right. Red, never the reading's colour, and the reading moves left of it
+    { alwaysClock = true; clockLarge = false; bool was24 = clock24;
+      clock24 = true; CHECK(cornerText().length() == 5 && cornerText()[2] == ':');
+      clock24 = false; { String t = cornerText(); CHECK(t.endsWith("AM") || t.endsWith("PM")); }
+      clock24 = true; infoColours = 0; infoPage = IP_FEED; infoStart = millis(); drawInfo();
+      int red = 0, green = 0; for (int y = 0; y < 6; y++) for (int x = 128 - 19; x < 128; x++) { if (dma->R[y][x]) red++; if (dma->G[y][x]) green++; }
+      CHECK(red > 20 && green == 0);                                   // only the red clock in its corner
+      int left = 0; for (int y = 0; y < 7; y++) for (int x = 90; x < 128 - 19; x++) if (dma->G[y][x]) left++;
+      CHECK(left > 0);                                                  // the green reading sits beside it, not under it
+      CHECK(px(127, 11) == std::make_pair(255, 0));                     // rows below the clock still reach the edge
+      clockLarge = true; drawInfo(); red = 0; for (int y = 0; y < 8; y++) for (int x = 128 - 31; x < 128 - 19; x++) if (dma->R[y][x] && !dma->G[y][x]) red++;
+      CHECK(red > 5 && cornerW == 0);                                   // Large is wider, and the corner is released after the frame
+      clockLarge = false; endInfo();
+      alwaysClock = false; cornerPrepare(); CHECK(cornerW == 0); alwaysClock = true; cornerPrepare(); CHECK(cornerW == 19 && cornerH == 6); cornerOff();
+      // the Feeds setup page: the switch, the size and the colours
+      server.authOk = true;
+      server.page("GET", "/feeds"); CHECK(has(server.lastBody, "Feeds setup") && has(server.lastBody, "Regular clock always shown"));
+      server.page("GET", "/feeds/setup"); CHECK(has(server.lastBody, "<body class=one>") && has(server.lastBody, "Always show clock") && has(server.lastBody, "Clock size") && has(server.lastBody, "class='oo on'"));
+      server.page("POST", "/feeds/toggle", {{"k","clock"},{"back","/feeds/setup"}}); CHECK(!alwaysClock);
+      server.page("POST", "/feeds/toggle", {{"k","clock"},{"back","/feeds/setup"}}); CHECK(alwaysClock);
+      server.page("POST", "/feeds/setup", {{"csize","1"},{"icol","2"}}); CHECK(clockLarge && infoColours == 2 && server.lastCode == 303);
+      server.page("POST", "/feeds/setup", {{"csize","0"},{"icol","0"}}); CHECK(!clockLarge && infoColours == 0);
+      clock24 = was24; alwaysClock = false; }
     // Home Assistant's switch turns it off, and the pieces go
     mqtt.inject("runboard/a3a4a5/feature/feed/set", "OFF"); mqtt.subs.clear(); tick(100);
     CHECK(!featFeed && feedPieces.empty() && !infoAvailable(IP_FEED) && mqtt.subs.size() == 2 && has(feedStatus().s, "off"));
@@ -749,7 +773,7 @@ int main() {
   // TD_PAGES=<folder>: write each web page there as HTML, for looking at in a browser (not a test)
   if (const char* dir = getenv("TD_PAGES")) {
     server.headers.clear(); server.authOk = true; apMode = false; adminPass = ADMIN_PASS; updAvail = true; updLatest = "2.2.1"; updNotes = "Example notes";
-    const char* pg[][2] = {{"/","home"},{"/display","display"},{"/feeds","feeds"},{"/feeds/builtin","feeds-builtin"},{"/feeds/schedule","feeds-schedule"},{"/feeds/connection","feeds-connection"},{"/mintyserver","mintyserver"},{"/files","files"},{"/wifi","wifi"},{"/updates","updates"},{"/diag","diag"},{"/info","info"}};
+    const char* pg[][2] = {{"/","home"},{"/display","display"},{"/feeds","feeds"},{"/feeds/builtin","feeds-builtin"},{"/feeds/schedule","feeds-schedule"},{"/feeds/setup","feeds-setup"},{"/feeds/connection","feeds-connection"},{"/mintyserver","mintyserver"},{"/files","files"},{"/wifi","wifi"},{"/updates","updates"},{"/diag","diag"},{"/info","info"}};
     auto put = [&](const std::string& name, const std::string& body) { FILE* f = fopen((std::string(dir) + "/" + name).c_str(), "wb"); if (f) { fwrite(body.data(), 1, body.size(), f); fclose(f); } };
     for (auto& x : pg) { server.page("GET", x[0]); put(std::string(x[1]) + ".html", server.lastBody); }
     server.authOk = false; server.page("GET", "/login"); put("login.html", server.lastBody);

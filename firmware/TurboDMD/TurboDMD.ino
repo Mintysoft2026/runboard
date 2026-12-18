@@ -270,6 +270,60 @@ void shadeColour(uint8_t s, uint8_t& r, uint8_t& g) {
   } else { r = l * redGain / 100; g = l * greenGain / 100; }
 }
 
+// ---------------- the always-on clock (2.2.0) ----------------
+// "The product is fundamentally a clock": while a feed or an animation shows, a small red clock
+// stays at the top right, like the time at the top of a phone. Feeds keep that corner clear for
+// it; an animation has it laid on top. It is never shown over a message.
+bool alwaysClock = true, clockLarge = false;
+bool timeValid();
+int cornerW = 0, cornerH = 0;                 // the corner kept for the clock while this frame is drawn (0 = none)
+uint8_t cornerBits[8][44];
+const uint8_t SMALL_DIGITS[13][5] = {         // 3 x 5: 0-9, A, P, M
+  {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},{7,4,7,1,7},{7,4,7,5,7},{7,1,1,1,1},{7,5,7,5,7},{7,5,7,1,7},
+  {7,5,7,5,5},{7,5,7,4,4},{5,7,7,5,5}};
+const uint8_t LARGE_DIGITS[13][7] = {         // 5 x 7: 0-9, A, P, M
+  {14,17,19,21,25,17,14},{4,12,4,4,4,4,14},{14,17,1,2,4,8,31},{31,2,4,2,1,17,14},{2,6,10,18,31,2,2},{31,16,30,1,1,17,14},
+  {6,8,16,30,17,17,14},{31,1,2,4,8,8,8},{14,17,17,14,17,17,14},{14,17,17,15,1,2,12},
+  {14,17,17,31,17,17,17},{30,17,17,30,16,16,16},{17,27,21,21,17,17,17}};
+// 15:54, or 3:54PM when the clock is set to 12 hours
+String cornerText() {
+  time_t now = time(nullptr); struct tm t; localtime_r(&now, &t);
+  char b[10];
+  if (clock24) snprintf(b, sizeof(b), "%02d:%02d", t.tm_hour, t.tm_min);
+  else snprintf(b, sizeof(b), "%d:%02d%s", (t.tm_hour + 11) % 12 + 1, t.tm_min, t.tm_hour >= 12 ? "PM" : "AM");
+  return String(b);
+}
+// Call before drawing a feed or an animation frame: works out the clock and the corner it needs
+void cornerPrepare() {
+  cornerW = cornerH = 0;
+  if (!alwaysClock || !timeValid()) return;
+  String txt = cornerText();
+  int cw = clockLarge ? 5 : 3, rows = clockLarge ? 7 : 5, w = 0;
+  for (size_t i = 0; i < txt.length(); i++) w += txt[i] == ':' ? 2 : cw + 1;
+  w += 1;                                      // (one clear line on the left; the last letter's gap is dropped)
+  if (w > 44) return;
+  memset(cornerBits, 0, sizeof(cornerBits));
+  int x = 2;
+  for (size_t i = 0; i < txt.length(); i++) {
+    char ch = txt[i];
+    if (ch == ':') { cornerBits[clockLarge ? 2 : 1][x] = 1; cornerBits[clockLarge ? 4 : 3][x] = 1; x += 2; continue; }
+    int gi = ch >= '0' && ch <= '9' ? ch - '0' : ch == 'A' ? 10 : ch == 'P' ? 11 : 12;
+    for (int r = 0; r < rows; r++) {
+      uint8_t bits = clockLarge ? LARGE_DIGITS[gi][r] : SMALL_DIGITS[gi][r];
+      for (int q = 0; q < cw; q++) if (bits >> (cw - 1 - q) & 1) cornerBits[r][x + q] = 1;
+    }
+    x += cw + 1;
+  }
+  cornerW = w; cornerH = rows + 1;
+}
+void cornerOff() { cornerW = cornerH = 0; }
+// true = this light belongs to the clock's corner: red for the clock, dark around it
+inline bool cornerAt(int x, int y, uint8_t& r, uint8_t& g) {
+  if (!cornerW || y >= cornerH || x < W - cornerW) return false;
+  r = cornerBits[y][x - (W - cornerW)] ? 255 : 0; g = 0;
+  return true;
+}
+
 void putPixel(int x, int y, uint8_t r, uint8_t g) {
   if (invertData) { r = 255 - r; g = 255 - g; }
   dma->drawPixelRGB888(swapPanels ? (x + 64) % W : x, y, r, g, 0);
@@ -293,6 +347,7 @@ void present(bool note, bool info = false) {
       uint8_t v = buf[y * W + x], r, g;
       if (note) { v = v < P_COUNT ? v : 0; r = NOTE_PAL[v][0]; g = NOTE_PAL[v][1]; if (info) infoColour(v, r, g); else if (noteFollow && v == P_TEXT) clockColour(true, r, g); }
       else shadeColour(v & 15, r, g);
+      cornerAt(x, y, r, g);
       putPixel(x, y, r, g);
     }
   }
@@ -726,7 +781,7 @@ void serviceAnimation() {
       if (!rawRead(sec + k, frameBuf + 512 * k)) { stopAnimation(); showCurrent(); return; }
     uint8_t* buf = canvas.getBuffer();
     for (int i = 0; i < 2048; i++) { buf[2 * i] = frameBuf[i] >> 4; buf[2 * i + 1] = frameBuf[i] & 15; }
-    present(false);
+    cornerPrepare(); present(false); cornerOff();
   } else if (fno >= 1 && fno <= player.frames) {
     // file layout: 8-byte header, 2*steps playlist bytes, then frames of 2048 bytes
     uint32_t hdrSteps = player.f.size() - (uint32_t)player.frames * 2048 - 8;   // real playlist length in bytes
@@ -734,7 +789,7 @@ void serviceAnimation() {
     player.f.read(frameBuf, 2048);
     uint8_t* buf = canvas.getBuffer();
     for (int i = 0; i < 2048; i++) { buf[2 * i] = frameBuf[i] >> 4; buf[2 * i + 1] = frameBuf[i] & 15; }
-    present(false);
+    cornerPrepare(); present(false); cornerOff();
   }
   unsigned long ms = (unsigned long)max((int)dur, 15) * 100 / max(animSpeedPct, 10);
   player.nextAt = millis() + ms;
@@ -777,7 +832,7 @@ String jsonEsc(const String& s) { String o = s; o.replace("\\", "\\\\"); o.repla
 // Text in the info palette, size 1 (6 px per character). align: 0 left, 1 centre, 2 right
 void infoText(const String& s, int x, int y, uint8_t colour, int align = 0, int size = 1) {
   int w = (int)s.length() * 6 * size - size;
-  if (align == 1) x = (W - w) / 2; else if (align == 2) x = W - w - x;
+  if (align == 1) x = (W - w) / 2; else if (align == 2) x = W - w - x - (y < cornerH ? cornerW : 0);   // stops short of the always-on clock
   canvas.setTextSize(size); canvas.setTextColor(colour); canvas.setCursor(x, y); canvas.print(s);
 }
 
@@ -820,6 +875,7 @@ void loadFeatures() {
   feedPrefix   = prefs.getString("feedPfx", FEED_DEFAULT_PREFIX);
   featMqtt     = prefs.getBool("fMqtt", false);
   // 2.2.0: a board that already talks to a broker without the Mintyserver feed is a Home Assistant board
+  alwaysClock = prefs.getBool("aClock", true); clockLarge = prefs.getBool("cLarge", false);
   { int h = prefs.getInt("useHa", -1); useHa = h < 0 ? (featMqtt && !featFeed) : h > 0; }
   feedGroupsOff = prefs.getString("fdGOff", "\n"); feedItemsOff = prefs.getString("fdIOff", "\n");
   if (!feedGroupsOff.startsWith("\n")) feedGroupsOff = "\n"; if (!feedItemsOff.startsWith("\n")) feedItemsOff = "\n";
@@ -867,6 +923,7 @@ void saveFeatures() {
   prefs.putBool("fFoot", featFootball); prefs.putBool("fTrain", featTrains);
   prefs.putBool("fCount", featCountdown); prefs.putBool("fMqtt", featMqtt);
   prefs.putBool("fFeed", featFeed); prefs.putString("feedPfx", feedPrefix);
+  prefs.putBool("aClock", alwaysClock); prefs.putBool("cLarge", clockLarge);
   prefs.putInt("useHa", useHa ? 1 : 0); prefs.putString("fdGOff", feedGroupsOff); prefs.putString("fdIOff", feedItemsOff);
   prefs.putBool("imono", infoColours == 2); prefs.putInt("icol", infoColours); prefs.putBool("nfollow", noteFollow);
   prefs.putInt("ievery", infoEveryMin); prefs.putInt("isecs", infoSecs);
@@ -1589,11 +1646,12 @@ void drawFeed() {
       int y = top + i * FEED_PITCH;
       uint8_t dimmer = feedStale(p) ? 8 : 0;
       uint8_t col = (p.level ? 2 + p.level : 2) | dimmer;
-      int room = FEED_COLS - (int)p.text.length() - 1;
+      int lost = y < cornerH ? cornerW : 0;                 // the always-on clock takes the end of this row
+      int room = FEED_COLS - (lost + 5) / 6 - (int)p.text.length() - 1;
       String name = (int)p.label.length() <= room ? p.label : p.shortName;
       if ((int)name.length() > room) name = name.substring(0, max(0, room));
       if (name.length()) { canvas.setTextColor(1 | dimmer); canvas.setCursor(0, y); canvas.print(name); }
-      canvas.setTextColor(col); canvas.setCursor(W - ((int)p.text.length() * 6 - 1), y); canvas.print(p.text);
+      canvas.setTextColor(col); canvas.setCursor(W - lost - ((int)p.text.length() * 6 - 1), y); canvas.print(p.text);
       if (p.bar >= 0 && y + 9 < H) {
         int full = (p.bar * W + 50) / 100;
         canvas.fillRect(0, y + 8, W, 2, col | 16);
@@ -1602,7 +1660,7 @@ void drawFeed() {
     }
   }
   uint8_t* buf = canvas.getBuffer();
-  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { uint8_t r, g; feedColour(buf[y * W + x], r, g); putPixel(x, y, r, g); }
+  for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { uint8_t r, g; feedColour(buf[y * W + x], r, g); cornerAt(x, y, r, g); putPixel(x, y, r, g); }
   dma->flipDMABuffer();
 }
 String feedStatus() {
@@ -1699,6 +1757,7 @@ void drawCountdown() {
 }
 void drawInfo() {
   lastInfoDraw = millis();
+  cornerPrepare();
   switch (infoPage) {
     case IP_WEATHER: drawWeather(); break;
     case IP_NEWS: drawNews(); break;
@@ -1707,6 +1766,7 @@ void drawInfo() {
     case IP_COUNTDOWN: drawCountdown(); break;
     case IP_FEED: drawFeed(); break;
   }
+  cornerOff();
 }
 bool startNextInfo() {        // picks the next available page; false if none
   for (int i = 0; i < IP_N; i++) {
@@ -2958,10 +3018,9 @@ void handleDisplayPage() {
        " <select aria-label='Quick pick' onchange=\"if(this.value){var v=this.value.split(',');this.form.rgain.value=v[0];this.form.ggain.value=v[1]}\"><option value=''>Quick pick...</option>"
        "<option value='100,0'>Red</option><option value='100,25'>Red-orange</option><option value='100,50'>Orange</option>"
        "<option value='100,100'>Amber</option><option value='60,100'>Yellow-green</option><option value='0,100'>Green</option></select>"
-       "<p><label>Feeds <select name=icol><option value=0" + String(infoColours == 0 ? " selected" : "") + ">Follow the clock colour</option>"
-       "<option value=1" + String(infoColours == 1 ? " selected" : "") + ">Mixed</option><option value=2" + String(infoColours == 2 ? " selected" : "") + ">Red only</option></select></label><br>" +
+       "<p>" +
        chk("nfollow", noteFollow, "Message letters in the clock colour (untick for the Vestaboard amber)") +
-       "</p><p><small>These panels have red and green lights only. Warnings (late trains) always stay red.</small></p></fieldset>";
+       "</p><p><small>These panels have red and green lights only. The colour of the feeds is under <a href=/feeds/setup>Feeds setup</a>.</small></p></fieldset>";
   h += "<fieldset><legend>Clock</legend>" + chk("clock24", clock24, "24-hour clock") + "</fieldset>";
   h += "<fieldset><legend>What plays</legend>" + num("animevery", animEveryMin, "A random animation every", 0, 1440) + " minutes <small>(0 = off)</small><br>" +
        num("animspeed", animSpeedPct, "Speed %", 10, 1000) +
@@ -2989,7 +3048,7 @@ void handleDisplaySave() {
   animEveryMin = constrain((int)server.arg("animevery").toInt(), 0, 1440);
   animSpeedPct = constrain((int)server.arg("animspeed").toInt(), 10, 1000);
   clock24      = server.hasArg("clock24");
-  if (server.hasArg("icol")) { infoColours = constrain((int)server.arg("icol").toInt(), 0, 2); noteFollow = server.hasArg("nfollow"); saveFeatures(); }
+  if (server.hasArg("cmode")) { noteFollow = server.hasArg("nfollow"); saveFeatures(); }
   flipEffect   = server.hasArg("flip");
   flipMs       = constrain((int)server.arg("flipms").toInt(), 20, 1000);
   flipSteps    = constrain((int)server.arg("flipsteps").toInt(), 1, 70);
@@ -3026,6 +3085,7 @@ void handleDisplaySave() {
 //   /feeds/source?src=m|h     readings sent by Mintyserver / Home Assistant, by group
 //   /feeds/readings?src=&g=   the single readings of one group
 //   /feeds/schedule           how often and how long
+//   /feeds/setup              colour of the feeds, Always show clock, Clock size
 //   /feeds/connection         the broker (Home Assistant setup / Mintyserver connection)
 //   /mintyserver              private, linked from nowhere: switches the Mintyserver feed on
 const char* const IC_GRID   = "<rect x=3 y=3 width=7 height=7 rx=1 /><rect x=14 y=3 width=7 height=7 rx=1 /><rect x=3 y=14 width=7 height=7 rx=1 /><rect x=14 y=14 width=7 height=7 rx=1 />";
@@ -3175,6 +3235,8 @@ void handleFeeds() {
   if (useHa) h += navRow(IC_HOME, "Home Assistant feeds", sourceStatus('h'), "/feeds/source?src=h");
   h += navRow(IC_CLOCK, "Feed display schedule", (infoEveryMin > 0 ? "Every " + String(infoEveryMin) + (infoEveryMin == 1 ? " minute" : " minutes") : String("Only when asked")) +
               " &middot; " + String(infoSecs) + " seconds each", "/feeds/schedule");
+  h += navRow(IC_COG, "Feeds setup", String(infoColours == 1 ? "Mixed colours" : infoColours == 2 ? "Red only" : "Clock colour") + " &middot; " +
+              (alwaysClock ? String(clockLarge ? "Large" : "Regular") + " clock always shown" : String("Clock not shown")), "/feeds/setup");
   int cs = connState();
   h += navRow(IC_LINK, connTitle(), connText(), "/feeds/connection", cs == 1 ? "st-ok" : cs == 2 ? "st-bad" : "");
   server.send(200, "text/html", h + "</div>" + feedsFoot());
@@ -3300,6 +3362,7 @@ void handleFeedsToggle() {
   }
   else if (k.startsWith("g:m:") || k.startsWith("g:h:")) feedListFlip(feedGroupsOff, k.substring(2, 82));
   else if (k.startsWith("i:m:") || k.startsWith("i:h:")) feedListFlip(feedItemsOff, k.substring(2, 82));
+  else if (k == "clock") alwaysClock = !alwaysClock;
   else if (k == "ha") { useHa = !useHa; if (!useHa) feedClearSrc('h'); mqttReconnect = true; }
   else if (k == "mqtt") { featMqtt = !featMqtt; mqttRetryAt = millis(); }
   else if (k == "mintyserver") { featFeed = !featFeed; mqttReconnect = true; }
@@ -3319,6 +3382,30 @@ void handleFeedsScheduleSave() {
   if (server.arg("a") == "now") { showInfoNow(); redirectTo("/feeds/schedule"); return; }
   if (server.hasArg("ievery")) infoEveryMin = constrain((int)server.arg("ievery").toInt(), 0, 1440);
   if (server.hasArg("isecs")) infoSecs = constrain((int)server.arg("isecs").toInt(), 3, 600);
+  feedsChanged();
+  redirectTo("/feeds");
+}
+String fSelect(const String& label, const char* name, const char* const* names, int n, int cur) {
+  String h = "<label><span>" + label + "</span><select name=" + name + ">";
+  for (int i = 0; i < n; i++) h += "<option value=" + String(i) + (i == cur ? " selected>" : ">") + names[i] + "</option>";
+  return h + "</select></label>";
+}
+// Feeds setup: the colour of the feeds, Always show clock and Clock size
+void handleFeedsSetupPage() {
+  if (!adminOk()) return;
+  static const char* const SIZES[2] = {"Regular", "Large"};
+  static const char* const COLOURS[3] = {"Follow the clock colour", "Mixed", "Red only"};
+  String h = feedsHead("Feeds setup", "/feeds", "Feeds") + "<div class=stack>" +
+             feedRow(IC_CLOCK, "Always show clock", "A small red clock at the top right of feeds and animations", "", alwaysClock ? 1 : 0, "clock", "/feeds/setup") +
+             "</div><form method=post action=/feeds/setup class=f>" + fSelect("Clock size", "csize", SIZES, 2, clockLarge ? 1 : 0) +
+             fSelect("Colour of the feeds" + infoI("Mixed gives names and readings their own colours. Readings sent with a level keep green, amber and red unless you choose Red only. "
+                                                   "Warnings such as late trains always stay red."), "icol", COLOURS, 3, infoColours) + FEEDS_SAVE + "</form>";
+  server.send(200, "text/html", h + feedsFoot());
+}
+void handleFeedsSetupSave() {
+  if (!adminOk()) return;
+  if (server.hasArg("csize")) clockLarge = server.arg("csize") == "1";
+  if (server.hasArg("icol")) infoColours = constrain((int)server.arg("icol").toInt(), 0, 2);
   feedsChanged();
   redirectTo("/feeds");
 }
@@ -3750,6 +3837,8 @@ void setup() {
   server.on("/feeds/toggle", HTTP_POST, handleFeedsToggle);
   server.on("/feeds/schedule", HTTP_GET, handleFeedsSchedulePage);
   server.on("/feeds/schedule", HTTP_POST, handleFeedsScheduleSave);
+  server.on("/feeds/setup", HTTP_GET, handleFeedsSetupPage);
+  server.on("/feeds/setup", HTTP_POST, handleFeedsSetupSave);
   server.on("/feeds/connection", HTTP_GET, handleFeedsConnectionPage);
   server.on("/feeds/connection", HTTP_POST, handleFeedsConnectionSave);
   server.on("/mintyserver", HTTP_GET, handleMintyserverPage);

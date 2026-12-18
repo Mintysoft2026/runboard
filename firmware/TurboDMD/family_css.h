@@ -1,5 +1,5 @@
 // Made by tools/make_assets.py from family.css. Do not edit by hand.
-// SHA-256 of family.css: 98058d3cc472f38f60812ea23e1d558551a5ba04c689a144504b844abe8802eb
+// SHA-256 of family.css: 32270384d21a0adcaa5cfc30f26e9b2926ba25d720fba4df310f2d240b97ee4f
 const char FAMILY_CSS[] PROGMEM =
   ":root{--bg:#0d0f14;--card:#191c25;--line:#2c3140;--text:#eceef2;--dim:#aeb4c2;--field:#0d0f14;--alt:#333949;--accent:#ffb300;--on-accent:#111;--ok:#6fdc8c;--bad:#ff8f8f;--danger:#a12b2b}\n"
   "*{box-sizing:border-box}\n"
@@ -79,7 +79,7 @@ const char FAMILY_CSS[] PROGMEM =
   "details.inf summary::-webkit-details-marker{display:none}\n"
   "details.inf>div{display:block;font-size:13px;color:var(--dim);margin:6px 0;white-space:normal}\n"
   ".f label{display:block;margin:6px 0}.f label>span{display:block;font-size:13px;color:var(--dim)}\n"
-  ".f input:not([type=checkbox]):not([type=color]){width:100%}\n"
+  ".f input:not([type=checkbox]):not([type=color]),.f select{width:100%}\n"
   ".f .two{display:flex;gap:10px}.f .two>label{flex:1;min-width:0}.f .two button{width:100%;margin:0}\n"
   ".f label.clr{display:inline;margin:0;font-size:13px;color:var(--dim)}.f label.clr input{width:16px;height:16px}\n"
   ".savebar{position:fixed;left:14px;bottom:10px;margin:0}.savebar button{margin:0}\n"
