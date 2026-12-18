@@ -133,15 +133,15 @@ The firmware version is in `FW_VERSION` near the top of `TurboDMD.ino` and goes 
 - **1.2.4**: Plays an original Run-DMD card directly (copied onto a microSD), read-only, as well as TurboDMD `anim` cards. The board detects which kind is in the slot at start-up. The Home page and Diagnostics show the card type and version, and Diagnostics warns if a card has no animations. The update address moves to `mintysoft2026.github.io/turbodmd` (boards on the old `/runboard/` address are switched automatically).
 - **2.0.0**: The first "Family" release, shared with TurboDMD Colour: the same menu (Home, Display, Features, Files, Wi-Fi, Updates, Diagnostics, Info), wording and look. The board is called TurboDMD everywhere (it was Runboard): `turbodmd.local`, the `TurboDMD-Setup` hotspot and `TD-` board IDs. The pinball scorekeeper is removed. Its own sign-in page with a Show button and *Keep me signed in*. Brightness in percent. A Files page that lists the card (read-only). Time zone and network name settings. The TurboDMD logo at start-up. Updates are checked with SHA-256 and must be for TurboDMD. Versions before 2.0.0 were published as "Runboard".
 - **2.1.0**: Data feed: readings sent over MQTT by Mintyserver or a Home Assistant automation are shown as a live info screen, in green, amber or red, with bars, and dimmer when out of date. A progress bar on the Updates page while a new version installs, which follows the board through its restart. Home-screen icons for iPhone and Android phones. Not yet tried on a real board.
+- **2.2.0**: The Features page became the **Feeds** pages: a short menu where every page fits one phone screen. Each built-in feed has a cog for its settings and an ON/OFF button (green ON, red OFF, grey OFF until it is set up). Readings sent by Mintyserver or Home Assistant are switched on and off by group and one by one. Every switched-on feed is shown each time the feeds are due. Each built-in feed has a shortest gap and a daily allowance for its requests that no setting can get round (trains are asked every 10 minutes). Timers were removed. A small red clock can stay at the top right while feeds and animations show (*Feeds setup*: Always show clock, Clock size).
 
 ## The web pages (http://turbodmd.local)
-Every page has the same menu: **Home, Display, Features, Files, Wi-Fi, Updates, Diagnostics, Info**. The footer shows the version and the board ID.
+Every page has the same menu: **Home, Display, Feeds, Files, Wi-Fi, Updates, Diagnostics, Info**. The footer shows the version and the board ID.
 
 - **Signing in**: the board has its own sign-in page. The user name is **admin**. **Show** lets you see what you type, and a wrong password says so. With *Keep me signed in on this device* ticked, that phone or computer is remembered for a year (up to 5 devices). A phone can save the password and fill it in with Face ID or a fingerprint. Changing the password signs every device out. Five wrong tries mean a minute's wait. Programs can still sign in with HTTP Basic.
-- **Home**: send a message, start or stop a timer, show live info now, play an animation, pause or resume the display, and restart the board. It warns while the starting password is still in use and when a new version is available.
-- **Timer**: type `5` (minutes), `4:30` or `1:00:00`, with an optional label. The panel counts down in big digits and flashes TIME'S UP for 30 seconds at the end.
+- **Home**: send a message, show the feeds now, play an animation, pause or resume the display, and restart the board. It warns while the starting password is still in use and when a new version is available.
 - **Display**: brightness (in percent), the brightness schedule, colours, animations and panel timing.
-- **Features**: turn each feature on or off.
+- **Feeds**: a short menu. *Built-in feeds* lists each feed with a cog for its settings and an ON/OFF button; *Feed display schedule* sets how often the feeds are shown and for how long; *Feeds setup* holds Always show clock, Clock size and the colour of the feeds; the last row is the connection to Home Assistant.
   - *Weather*: Open-Meteo, no key needed. Enter your latitude and longitude.
   - *News*: any RSS feed. It starts on BBC News.
   - *Football*: needs a free key from football-data.org and your team's number.
@@ -223,7 +223,7 @@ The library can't go slower than 8 MHz.
 
 ## Not yet verified
 
-- **2.0.0 and 2.1.0 have not run on a real board yet** (no TurboDMD hardware exists at the time of writing). It passes the PC tests only. The start-up logo, the sign-in page on a phone and the new download check are untested on hardware.
+- **2.0.0, 2.1.0 and 2.2.0 have not run on a real board yet** (no TurboDMD hardware exists at the time of writing). It passes the PC tests only. The start-up logo, the sign-in page on a phone and the new download check are untested on hardware.
 - From 1.2, every release is compiled for the ESP32 with arduino-cli (esp32 core 3.0.7) and checked with host tests. The tests cover the message, drawing, timer, sign-in, web pages, live-info parsers, Home Assistant, Improv, update and rollback logic. Live internet sources (Open-Meteo, BBC RSS, football-data.org, Rail Data) were tested against sample replies, not live calls.
 - Frame timing: the card's duration values are assumed to be milliseconds. If animations run too fast or too slow, change **Animation speed %**.
 - Whether these HUB08 panels need inverted data. The test pattern will show this.
